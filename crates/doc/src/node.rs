@@ -119,11 +119,15 @@ pub enum NodeKind {
         #[serde(default)]
         flows: Vec<crate::proto::Flow>,
         #[serde(default)]
-        prototype: crate::proto::PrototypeSettings,
+        prototype: Box<crate::proto::PrototypeSettings>,
         /// The page chosen to open the file on for everyone (`page.setOpening`; at most one page):
         /// saving writes it as the document's `current_page` instead of the page the saver was viewing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         opening: bool,
+        /// The page this one sits under in the pages list (see [`crate::PageRow`]); list
+        /// organisation only, each page keeps its own canvas.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_parent: Option<NodeId>,
         /// The sound files the page's Motion timeline plays (see [`AudioTrack`](crate::anim::motion::AudioTrack)).
         #[serde(default, skip_serializing_if = "crate::anim::motion::no_audio", deserialize_with = "crate::anim::motion::read_audio")]
         audio: crate::anim::motion::PageAudio,

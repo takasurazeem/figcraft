@@ -403,7 +403,12 @@ fn rename_in_node(n: &mut Node, map: &BTreeMap<NodeId, NodeId>, swaps: &[String]
                 }
             }
         }
-        NodeKind::Page { flows, .. } => flows.iter_mut().for_each(|f| to(&mut f.start)),
+        NodeKind::Page { flows, page_parent, .. } => {
+            flows.iter_mut().for_each(|f| to(&mut f.start));
+            if let Some(p) = page_parent {
+                to(p);
+            }
+        }
         // Characters carry paints of their own: the text's style and each range's.
         NodeKind::Text(t) => {
             let styles = std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style));

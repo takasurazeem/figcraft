@@ -584,6 +584,8 @@ pub(super) fn append_pages(doc: &mut Document, other: &Document) -> Result<Vec<N
         }
     }
     let mut new_pages = Vec::new();
+    // Each imported page's new id, to keep the pages grouped as they were.
+    let mut page_ids = std::collections::BTreeMap::new();
     for pg in &other.pages {
         let Some(pn) = other.node(*pg) else { continue };
         let np = doc.add_page(&pn.name);
@@ -599,6 +601,14 @@ pub(super) fn append_pages(doc: &mut Document, other: &Document) -> Result<Vec<N
             doc.paste_nodes(&nodes, &map, *c, np, None)?;
         }
         new_pages.push(np);
+        page_ids.insert(*pg, np);
+    }
+    for np in &new_pages {
+        if let Some(n) = doc.node_mut(*np)
+            && let NodeKind::Page { page_parent, .. } = &mut n.kind
+        {
+            *page_parent = page_parent.and_then(|p| page_ids.get(&p).copied());
+        }
     }
     if !cached.is_empty() {
         let store = doc.ensure_library_store();

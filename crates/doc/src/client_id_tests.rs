@@ -117,6 +117,7 @@ fn pages_can_be_inserted_onto_a_page_less_base() {
             flows: vec![],
             prototype: Default::default(),
             opening: false,
+            page_parent: None,
             audio: Default::default(),
         },
         "P",

@@ -376,6 +376,8 @@ mod open_issues_tests;
 #[cfg(test)]
 mod padding_individual_tests;
 #[cfg(test)]
+mod page_groups_tests;
+#[cfg(test)]
 mod page_variable_modes_tests;
 #[cfg(test)]
 mod pages_scroll_tests;
@@ -629,6 +631,7 @@ pub use panels::layout_panel;
 pub use panels::list_drag;
 pub use panels::markdown_panel;
 pub use panels::mind_outline;
+pub use panels::page_groups;
 pub use panels::proto_editor;
 pub use panels::proto_media;
 pub use panels::proto_panel;

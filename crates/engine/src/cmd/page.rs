@@ -81,10 +81,26 @@ fn page_target(s: &Session, cmd: &str, p: &Value) -> crate::Result<NodeId> {
     Ok(target)
 }
 
+/// The page param `key` names, which must be a page.
+fn page_named(s: &Session, cmd: &str, p: &Value, key: &str) -> crate::Result<NodeId> {
+    let id = req_id(cmd, p, key)?;
+    if !s.doc()?.pages.contains(&id) {
+        return Err(bad(cmd, format!("{id} is not a page")));
+    }
+    Ok(id)
+}
+
 /// The page and ruler guide commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!("page.add", "Add page", "{name?} (a name starting with a hyphen adds a divider)", true, |s, p| {
+        spec!("page.add", "Add page", "{name?, parent? (page id to add it under)} (a name starting with a hyphen adds a divider)", true, |s, p| {
+            let parent = match p.get("parent") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(page_named(s, "page.add", p, "parent")?),
+            };
+            if parent.is_some_and(|parent| s.doc().is_ok_and(|d| d.is_divider(parent))) {
+                return Err(bad("page.add", "a divider can't hold pages"));
+            }
             // An added page takes the current page's colour; the theme only decides new files.
             let current = s.page().ok().and_then(|p| match s.doc().ok()?.node(p)?.kind {
                 NodeKind::Page { background, .. } => Some(background),
@@ -96,6 +112,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = doc.add_page(&name);
             if let NodeKind::Page { background: b, .. } = &mut doc.get_mut(id)?.kind {
                 *b = background;
+            }
+            if parent.is_some() {
+                doc.move_page(id, parent, None)?;
             }
             if doc.is_divider(id) {
                 return Ok(json!({"id": id, "divider": true}));
@@ -130,6 +149,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let name = req_string("page.rename", p, "name")?;
             let id = page_target(s, "page.rename", p)?;
             let doc = s.doc_mut()?;
+            // It would turn into a divider, which can't hold pages.
+            if name.starts_with('-') && doc.get(id)?.children.is_empty() && doc.page_rows().iter().any(|r| r.parent == Some(id)) {
+                return Err(bad("page.rename", "a page that holds pages can't become a divider"));
+            }
             doc.get_mut(id)?.name = name;
             let at = doc.pages.iter().position(|p| *p == id).unwrap_or(0);
             settle(s, "page.rename", at)?;
@@ -176,23 +199,48 @@ pub fn specs() -> Vec<CommandSpec> {
                     .collect();
                 *pr = prototype;
             }
-            // Keep the new page right after the source.
-            if let Some(si) = doc.pages.iter().position(|x| *x == src) {
-                doc.pages.retain(|x| *x != np);
-                doc.pages.insert(si + 1, np);
+            // Keep the new page right after the source (and the pages under it), beside it.
+            let rows = doc.page_rows();
+            if let Some(si) = rows.iter().position(|r| r.id == src) {
+                let row = rows.get(si).copied();
+                let after = si + 1 + row.map_or(0, |r| r.holds);
+                doc.move_page(np, row.and_then(|r| r.parent), Some(after))?;
             }
             s.ds_mut()?.page = np;
             Ok(json!({"id": np}))
         }),
-        spec!("page.move", "Move page", "{id?, index}", true, |s, p| {
-            let k = req_index("page.move", p, "index")?;
-            let id = page_target(s, "page.move", p)?;
-            let doc = s.doc_mut()?;
-            doc.pages.retain(|x| *x != id);
-            let k = k.min(doc.pages.len());
-            doc.pages.insert(k, id);
-            ok()
-        }),
+        spec!(
+            "page.move",
+            "Move page",
+            "{id?, index?, parent? (page id to move it under; null: the top level)} (index: its place in page.list counted without it and the pages under it, which move along; at least one of index and parent) → {index, parent}",
+            true,
+            |s, p| {
+                let cmd = "page.move";
+                let index = match p.get("index") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(req_index(cmd, p, "index")?),
+                };
+                // Present and null means the top level; absent keeps the parent.
+                let parent = match p.get("parent") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(_) => Some(Some(page_named(s, cmd, p, "parent")?)),
+                };
+                if index.is_none() && parent.is_none() {
+                    return Err(bad(cmd, "missing `index` or `parent`"));
+                }
+                let id = page_target(s, cmd, p)?;
+                let doc = s.doc_mut()?;
+                let now = doc.page_parent(id);
+                let parent = parent.unwrap_or(now);
+                if index.is_none() && parent == now {
+                    let index = doc.page_rows().iter().position(|r| r.id == id);
+                    return Ok(json!({"index": index, "parent": parent}));
+                }
+                let index = doc.move_page(id, parent, index)?;
+                Ok(json!({"index": index, "parent": parent}))
+            }
+        ),
         spec!(
             "page.setBackground",
             "Page background",
@@ -234,14 +282,16 @@ pub fn specs() -> Vec<CommandSpec> {
                 ok()
             }
         ),
-        spec!("page.list", "List pages", "{}", false, |s, _| {
+        spec!("page.list", "List pages", "{} → [{id, name, current, children (layers), divider, parent}]", false, |s, _| {
             let doc = s.doc()?;
             let cur = s.page()?;
             Ok(Value::Array(
-                doc.pages
+                doc.page_rows()
                     .iter()
-                    .filter_map(|p| doc.node(*p))
-                    .map(|n| json!({"id": n.id, "name": n.name, "current": n.id == cur, "children": n.children.len(), "divider": doc.is_divider(n.id)}))
+                    .filter_map(|r| Some((r, doc.node(r.id)?)))
+                    .map(|(r, n)| {
+                        json!({"id": n.id, "name": n.name, "current": n.id == cur, "children": n.children.len(), "divider": doc.is_divider(n.id), "parent": r.parent})
+                    })
                     .collect(),
             ))
         }),

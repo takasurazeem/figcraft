@@ -11,7 +11,7 @@ use crate::a11y::{self, Region, RowInfo, Tip};
 use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, compact_label_font, regular, semibold};
-use crate::{FigApp, LeftTab};
+use crate::{FigApp, LeftTab, page_groups};
 
 pub const ROW: f32 = 32.0;
 /// Width of the icon rail left of the side panel; the Home tab above it is as wide.
@@ -501,9 +501,9 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
     if app.ui.page_search {
         search_field(ui, w, search_id, tr("Search pages"), &mut app.ui.page_filter, &mut app.ui.page_search, sresp.clicked());
     }
+    let mut pages = page_groups::pages(app);
+    let grouped = pages.iter().any(|p| p.row.holds > 0);
     let Ok(ds) = app.session.ds() else { return };
-    let pages: Vec<(NodeId, String, bool)> =
-        ds.doc.pages.iter().filter_map(|p| ds.doc.node(*p).map(|n| (*p, n.name.clone(), ds.doc.is_divider(*p)))).collect();
     let filter = app.ui.page_filter.trim().to_lowercase();
     let filtering = !filter.is_empty();
     let cur = ds.page;
@@ -515,15 +515,26 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
     let dragging: Option<NodeId> = ui.data(|d| d.get_temp(layer_drag_id()));
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let mut move_to: Option<(NodeId, String)> = None;
-    // Pages are dragged up and down the list to reorder them.
-    let mut reorder = crate::list_drag::ListDrag::in_order(ui, "pages");
+    // Pages are dragged in the list to reorder and group them.
+    let mut drag_started = None;
+    let mut rows = Vec::new();
+    let mut fold = None;
+    let mut add_under = None;
+    let mut ungroup = None;
     let page_key = (uid, cur);
     let scroll_to_cur = app.ui.pages_seen_page != Some(page_key);
     let mut current_row_rendered = false;
     // A long list scrolls in its own area, so the layers keep their room below it.
     let max_h = pages_list_height(app.ui.pages_height, ui.available_height());
-    let mut moved = egui::ScrollArea::vertical().id_salt("pages_list").max_height(max_h).show(ui, |ui| {
-        for (k, (id, name, divider)) in pages.iter().cloned().enumerate() {
+    // A page opened from elsewhere (a link, the palette) shows in the list.
+    if scroll_to_cur {
+        page_groups::reveal(app, &mut pages, cur);
+    }
+    let visible = if filtering { (0..pages.len()).collect() } else { page_groups::shown(&pages) };
+    let moved = egui::ScrollArea::vertical().id_salt("pages_list").max_height(max_h).show(ui, |ui| {
+        for k in visible {
+            let Some(page) = pages.get(k) else { continue };
+            let (id, name, divider) = (page.row.id, page.name.clone(), page.divider);
             if filtering && (divider || !name.to_lowercase().contains(&filter)) {
                 continue;
             }
@@ -539,15 +550,23 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 }
             }
             if !filtering && !dev {
-                reorder.row_by(&resp, k, r, || if divider { tr("Divider").to_string() } else { name.clone() });
+                if resp.drag_started() {
+                    drag_started = Some(id);
+                }
+                rows.push((k, r));
             }
             a11y::list_item(&resp, if divider { tr("Divider") } else { &name }, id == cur);
             let r = r.shrink2(vec2(8.0, 0.0));
             a11y::ring_around(ui, r, &resp);
+            // Search results are a flat list.
+            let inset = if filtering || !grouped { 0.0 } else { page_groups::indent(page.row.depth) + page_groups::ARROW };
+            // The count of pages a folded group holds, at the end of its row.
+            let count = if page.folded && !filtering { 20.0 } else { 0.0 };
             let renaming = app.ui.rename_page.as_ref().is_some_and(|(i, _)| *i == id);
             if divider && !renaming {
                 // A divider is a line between pages: it opens nothing and takes no layers.
-                ui.painter().line_segment([pos2(r.min.x + 10.0, r.center().y), pos2(r.max.x - 10.0, r.center().y)], Stroke::new(1.0, t.border));
+                let ends = [r.min.x + 10.0 + inset, r.max.x - 10.0].map(|x| pos2(crate::widgets::flip_x(rtl, r, x), r.center().y));
+                ui.painter().line_segment(ends, Stroke::new(1.0, t.border));
             } else if resp.hovered() || id == cur {
                 ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
             }
@@ -568,7 +587,7 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 }
             }
             if renaming {
-                let tr = Rect::from_min_max(pos2(r.min.x + 8.0, r.min.y + 4.0), pos2(r.max.x - 4.0, r.max.y - 4.0));
+                let tr = Rect::from_min_max(pos2(r.min.x + 8.0 + inset, r.min.y + 4.0), pos2(r.max.x - 4.0, r.max.y - 4.0));
                 let tr = crate::widgets::flip_rect(rtl, r, tr);
                 let start = ui.data_mut(|d| d.remove_temp::<bool>(page_rename_start_id())).unwrap_or(false);
                 let font = if id == cur { semibold(11.0) } else { regular(11.0) };
@@ -582,8 +601,17 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 }
             } else if !divider {
                 let font = if id == cur { semibold(11.0) } else { regular(11.0) };
-                let at = pos2(crate::widgets::flip_x(rtl, r, r.min.x + 10.0), r.center().y);
-                crate::bidi::paint_name_from(ui.painter(), at, rtl, &name, font, t.text, r.width() - 14.0);
+                let at = pos2(crate::widgets::flip_x(rtl, r, r.min.x + 10.0 + inset), r.center().y);
+                crate::bidi::paint_name_from(ui.painter(), at, rtl, &name, font, t.text, r.width() - 14.0 - inset - count);
+            }
+            if count > 0.0 {
+                let at = pos2(crate::widgets::flip_x(rtl, r, r.max.x - 8.0), r.center().y);
+                let end = if rtl { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER };
+                ui.painter().text(at, end, page.row.holds, regular(11.0), t.text_secondary);
+            }
+            // After the row's own area, so a click on the arrow folds rather than opens.
+            if !filtering && page.row.holds > 0 && page_groups::fold_arrow(ui, r, page, rtl) {
+                fold = Some(k);
             }
             if resp.clicked() && !divider {
                 select = Some(id);
@@ -601,6 +629,18 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                     if !crate::menus::dev_mode_refuses(app, "page.rename") {
                         app.ui.rename_page = Some((id, name.clone()));
                         ui.data_mut(|d| d.insert_temp(page_rename_start_id(), true));
+                    }
+                    ui.close();
+                }
+                if !divider && ui.button(tr("Add page inside")).clicked() {
+                    if !crate::menus::dev_mode_refuses(app, "page.add") {
+                        add_under = Some(id);
+                    }
+                    ui.close();
+                }
+                if page.row.parent.is_some() && ui.button(tr("Move out of group")).clicked() {
+                    if !crate::menus::dev_mode_refuses(app, "page.move") {
+                        ungroup = Some(k);
                     }
                     ui.close();
                 }
@@ -639,8 +679,10 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 }
             });
         }
-        reorder.finish(ui)
+        page_groups::dragged(ui, drag_started);
+        page_groups::finish_drag(ui, &pages, &rows, rtl)
     });
+    let mut moved = moved;
     if current_row_rendered {
         app.ui.pages_seen_page = Some(page_key);
     }
@@ -650,11 +692,31 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
         moved.inner = None;
         move_to = None;
     }
-    if let Some((from, to)) = moved.inner
-        && let Some((id, ..)) = pages.get(from)
+    if let Some((id, drop)) = moved.inner
         && !crate::menus::dev_mode_refuses(app, "page.move")
     {
-        app.run("page.move", json!({"id": id, "index": to}));
+        let mut params = json!({"id": id, "parent": drop.parent});
+        if let Some(index) = drop.index {
+            params["index"] = json!(index);
+        }
+        app.run("page.move", params);
+    }
+    if let Some(k) = fold
+        && let Some(page) = pages.get_mut(k)
+    {
+        let folded = !page.folded;
+        page_groups::set_folded(app, page, folded);
+    }
+    if let Some(parent) = add_under {
+        app.run("page.add", json!({"parent": parent}));
+    }
+    // Out one level: just after the group it leaves.
+    if let Some(page) = ungroup.and_then(|k| pages.get(k))
+        && let Some((at, group)) = pages.iter().enumerate().find(|(_, p)| Some(p.row.id) == page.row.parent)
+    {
+        // Counted without the page and those under it.
+        let index = at + group.row.holds - page.row.holds;
+        app.run("page.move", json!({"id": page.row.id, "parent": group.row.parent, "index": index}));
     }
     if let Some((id, new)) = rename_done {
         app.ui.rename_page = None;

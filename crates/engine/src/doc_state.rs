@@ -53,7 +53,11 @@ impl Footprint {
         let nodes = after.changed_ids(before, usize::MAX).unwrap_or_default();
         let timelines: BTreeSet<NodeId> =
             before.timelines.keys().chain(after.timelines.keys()).filter(|p| before.timelines.get(*p) != after.timelines.get(*p)).copied().collect();
-        let mut pages: BTreeSet<NodeId> = nodes.iter().filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
+        // Regrouping a page in the pages list is no edit of that page: like a reorder, it belongs
+        // to the page it was made on.
+        let regrouped = |id: &NodeId| matches!((before.node(*id), after.node(*id)), (Some(a), Some(b)) if figcraft_doc::only_regrouped(a, b));
+        let mut pages: BTreeSet<NodeId> =
+            nodes.iter().filter(|id| !regrouped(id)).filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
         pages.extend(&timelines);
         let is_page = |id: &NodeId| after.node(*id).or_else(|| before.node(*id)).is_some_and(|n| n.is_page());
         let mains: BTreeSet<NodeId> = nodes

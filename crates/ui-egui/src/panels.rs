@@ -12,6 +12,7 @@ pub mod layout_panel;
 pub mod list_drag;
 pub mod markdown_panel;
 pub mod mind_outline;
+pub mod page_groups;
 pub mod proto_editor;
 pub mod proto_media;
 pub mod proto_panel;

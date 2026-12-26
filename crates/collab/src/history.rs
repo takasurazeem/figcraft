@@ -251,6 +251,29 @@ impl Step {
         written.chain(self.nodes.keys().copied()).collect()
     }
 
+    /// The [`layers`](Self::layers) that place the step on a page: all but the pages it only
+    /// regrouped in the pages list. Like reordering pages, that belongs to every page.
+    fn placed_layers(&self) -> BTreeSet<NodeId> {
+        let ungrouped = |v: &Json| {
+            let mut kind = v.read::<figcraft_doc::NodeKind>("kind").ok()?;
+            let figcraft_doc::NodeKind::Page { page_parent, .. } = &mut kind else { return None };
+            *page_parent = None;
+            Some(kind)
+        };
+        let mut layers = self.layers();
+        for (t, [before, after]) in &self.writes {
+            if let Target::Node(id, Prop::Kind) = t
+                && !self.nodes.contains_key(id)
+                && let (Some(a), Some(b)) = (before.as_ref().and_then(ungrouped), after.as_ref().and_then(ungrouped))
+                && a == b
+                && self.writes.keys().all(|o| !matches!(o, Target::Node(n, p) if n == id && *p != Prop::Kind))
+            {
+                layers.remove(id);
+            }
+        }
+        layers
+    }
+
     /// The parents the step's layers have on either side of it: those a layer it moved left and
     /// went to, and those a layer it creates or brings back goes under. Taking it back or again
     /// needs them.
@@ -294,7 +317,7 @@ impl Step {
             }
             None
         };
-        self.layers().into_iter().chain(self.page_anchors()).filter_map(page_in).collect()
+        self.placed_layers().into_iter().chain(self.page_anchors()).filter_map(page_in).collect()
     }
 
     /// The pages the step belongs to, the first of them that is left, when none of the pages of
@@ -302,7 +325,7 @@ impl Step {
     /// shown right after it. None for a step that changed no layer and no page's setting (a
     /// style, a variable): that belongs to every page.
     pub fn fallback_pages(&self) -> &[NodeId] {
-        if self.layers().is_empty() && self.page_anchors().is_empty() { &[] } else { &self.origin }
+        if self.placed_layers().is_empty() && self.page_anchors().is_empty() { &[] } else { &self.origin }
     }
 
     /// The main components of the instances the step creates, brings back or turns layers into:

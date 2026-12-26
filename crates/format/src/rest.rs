@@ -572,7 +572,7 @@ impl<'a> Ctx<'a> {
         if let Some(s) = proto::page_settings(c)
             && let Some(NodeKind::Page { prototype, .. }) = self.doc.node_mut(page).map(|n| &mut n.kind)
         {
-            *prototype = s;
+            **prototype = s;
         }
         for f in list(c, "flowStartingPoints") {
             if let Some(start) = text(f, "nodeId") {

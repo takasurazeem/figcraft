@@ -421,6 +421,7 @@ impl Document {
                 flows: Vec::new(),
                 prototype: Default::default(),
                 opening: false,
+                page_parent: None,
                 audio: Default::default(),
             },
             STORE_NAME,

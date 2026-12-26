@@ -115,6 +115,9 @@ pub struct Prefs {
     /// The height asked for the main window's pages list, dragged at its lower edge (`None`: a
     /// share of the panel; the interface keeps it within its limits).
     pub pages_height: Option<f32>,
+    /// Page groups folded in the pages list, by page token (or file and page id).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folded_pages: Vec<String>,
     /// The interface language: a language code ("en", "es", "pt-BR") or "system" (the OS or browser
     /// language). Languages without a catalog show English.
     pub language: String,
@@ -350,6 +353,7 @@ impl Default for Prefs {
             tool_foreground: String::new(),
             panel_widths: (240.0, 240.0),
             pages_height: None,
+            folded_pages: Vec::new(),
             language: "system".into(),
             user_name: cmd::comment::DEFAULT_AUTHOR.into(),
             was_default_name: false,

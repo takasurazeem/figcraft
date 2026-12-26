@@ -28,6 +28,7 @@ mod image_data;
 pub mod library;
 mod markdown;
 pub mod node;
+mod page_tree;
 pub mod plugin_store;
 pub mod props;
 pub mod proto;
@@ -65,6 +66,7 @@ pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
 pub use markdown::*;
 pub use node::*;
+pub use page_tree::{PageRow, only_regrouped};
 pub use plugin_store::PluginStore;
 pub use props::*;
 pub use repeat::{MAX_APPLIED_LAYERS, MAX_PATTERN_DEPTH, MAX_REPEAT_LOAD, Repeat, RepeatKind, each_repeat};
@@ -596,6 +598,7 @@ impl Document {
                 flows: Vec::new(),
                 prototype: Default::default(),
                 opening: false,
+                page_parent: None,
                 audio: Default::default(),
             },
             name,
@@ -720,6 +723,7 @@ impl Document {
             if self.pages.len() <= 1 {
                 return Err(DocError::Invalid("a file needs at least one page".into()));
             }
+            self.lift_pages_under(id);
             self.pages.retain(|p| *p != id);
             // A page's timeline settings go with the page: leaving the entry behind would keep it
             // in the saved and synchronized document until `repair` ran.
@@ -1403,6 +1407,9 @@ impl Document {
                 note(&mut issues, || format!("page {id} has a parent"));
             }
         }
+        if self.has_stray_page_parent() {
+            note(&mut issues, || "a page is grouped under a page that can't hold it".to_string());
+        }
         let reachable = self.reachable();
         for id in self.nodes.keys().filter(|k| !reachable.contains(*k)) {
             note(&mut issues, || format!("{id} is not under a page (cycle or detached)"));
@@ -1491,6 +1498,7 @@ impl Document {
             self.current_page = self.pages.first().copied();
         }
         self.link_layer_text_styles();
+        self.repair_page_parents();
     }
 
     /// Text layers linked to a text style whose chars carry no link (files from before per-char
