@@ -1364,8 +1364,9 @@ fn draw_apart(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
 }
 
 /// Draw `n` where it is a frame that clips and paints something of its own, a fill, a border or an inner shadow, with layers in it
-/// that blend: the system's graphics finish it before they lay it down, so those blend with what is in the frame only. Not where
-/// one of its own fills or inner shadows blends. False, with nothing drawn, for any other.
+/// or inner shadows that blend: the system's graphics finish it before they lay it down, so those blend with what is in the
+/// frame only. Not where
+/// one of its own fills blends, exported or not. False, with nothing drawn, for any other.
 #[inline(never)]
 fn draw_closed(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) -> bool {
     let shown = || n.fills.iter().filter(|f| f.visible && f.opacity > 0.0);
@@ -1374,9 +1375,9 @@ fn draw_closed(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: 
     let blends = |b: BlendMode| !matches!(b, BlendMode::Normal | BlendMode::PassThrough);
     let paints = || shown().next().is_some() || n.has_visible_stroke() || insides().next().is_some();
     if !(ctx.system_edges && n.visible && n.clip && n.kind.is_frame_like() && n.blend == BlendMode::PassThrough)
-        || shown().map(|f| f.blend).chain(insides()).any(blends)
+        || n.fills.iter().any(|f| f.visible && (f.opacity > 0.0 || !f.show_in_export) && blends(f.blend))
         || !paints()
-        || !n.children.iter().filter_map(|c| ctx.doc.node(*c)).any(|c| c.visible && blends_below(ctx.doc, c))
+        || !(insides().any(blends) || n.children.iter().filter_map(|c| ctx.doc.node(*c)).any(|c| c.visible && blends_below(ctx.doc, c)))
     {
         return false;
     }
@@ -1423,7 +1424,7 @@ fn draw_stepped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth:
 }
 
 /// [`draw_node`] for a node already looked up.
-pub(crate) fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) {
+fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) {
     let toned = toned(ctx, n);
     let n = toned.as_deref().unwrap_or(n);
     // Its drop shadows as drawn: an unclipped frame's without their spread.
@@ -1954,26 +1955,34 @@ fn draw_inner_shadows(
     uncut: bool,
 ) {
     let system = ctx.shadows_on(on).framed(n.clip && n.kind.is_frame_like());
-    let cast = if uncut { shadow::inner_shadow_uncut } else { shadow::inner_shadow };
+    // In a frame that is a glass with light, the system draws them by themselves first, and cuts what they come to: their
+    // blend modes reach only each other.
+    let lit = |e: &Effect| e.visible && matches!(&e.kind, EffectKind::Glass(g) if g.pull && g.light_intensity > 0.0);
+    let apart = n.kind.is_frame_like() && n.effects.iter().any(lit);
+    let cast = if uncut || apart { shadow::inner_shadow_uncut } else { shadow::inner_shadow };
     let shadows = n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::InnerShadow(s) = &e.kind { Some(s) } else { None });
     let shadows = shadows.filter_map(|s| Some((shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, system, s))?, s.blend)));
-    let mut draw = |sh: &Pixmap, blend: BlendMode| {
-        if uncut {
-            ctx.composite(p, at, sh, 1.0, blend);
-        } else {
-            ctx.lay(p, at, sh, 1.0, blend);
-        }
-    };
-    // On a glass with light, the system draws them by themselves first: their blend modes reach only each
-    // other.
-    if n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::Glass(g) if g.pull && g.light_intensity > 0.0))
+    if apart
         && let Some(_held) = crate::layer_budget::Held::take(size.0, size.1, 1)
         && let Some(mut own) = Pixmap::new(size.0, size.1)
     {
         shadows.for_each(|(sh, blend)| ctx.composite(&mut own, (0, 0), &sh, 1.0, blend));
-        return draw(&own, BlendMode::Normal);
+        if uncut {
+            return ctx.composite(p, at, &own, 1.0, BlendMode::Normal);
+        }
+        if let Some(cover) = shape.and_then(|sh| shadow::spread_alpha(std::slice::from_ref(sh), 0.0, lxf, size.0, size.1, true)) {
+            crate::fx::mask_by(&mut own, &cover, false);
+            ctx.lay(p, at, &own, 1.0, BlendMode::Normal);
+        }
+        return;
     }
-    shadows.for_each(|(sh, blend)| draw(&sh, blend));
+    shadows.for_each(|(sh, blend)| {
+        if uncut {
+            ctx.composite(p, at, &sh, 1.0, blend);
+        } else {
+            ctx.lay(p, at, &sh, 1.0, blend);
+        }
+    });
 }
 
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as
@@ -2083,6 +2092,13 @@ fn backdrop_layer(
     lxf: Affine,
     uncut: bool,
 ) -> Option<Pixmap> {
+    // In a group with a blend mode of its own, nothing of it shows round an opaque fill over it, not even along the edge.
+    // (Round a text's letters it does.)
+    let covered =
+        || n.fills.iter().any(|f| f.visible && matches!(f.blend, BlendMode::Normal | BlendMode::PassThrough) && shadow::fills_opaque(ctx.doc, n, f));
+    if ctx.system_edges && !matches!(n.kind, NodeKind::Text(_)) && covered() && backdrop::blended_group(ctx.doc, n).is_some() {
+        return None;
+    }
     let ((lx, ly), (lw, lh)) = (at, size);
     let pad = backdrop::pad(n, ctx.scale);
     let p = i32::try_from(pad).unwrap_or(0);
@@ -2648,14 +2664,23 @@ fn system_line(props: &figcraft_doc::StrokeProps, width: f64) -> Option<crate::s
 fn paint_border(ctx: &Ctx, pix: &mut Pixmap, n: &Node, (cover, place): (&Pixmap, (i32, i32)), within: tiny_skia::Rect, xf: Affine) -> bool {
     let shown = || n.strokes.iter().filter(|p| p.visible && p.opacity > 0.0);
     // In a plain colour, that takes its share of each pixel first, as in any fill.
-    let plain = |p: &Paint| matches!(p.kind, PaintKind::Solid { .. }) && matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough);
-    if shown().all(plain) {
+    // So it does in one that adds up no further than white or black: before that.
+    let plain = |p: &Paint| matches!(p.kind, PaintKind::Solid { .. }) && (matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough) || adds(p));
+    let room = shown().any(adds).then(|| crate::layer_budget::Held::take(cover.width(), cover.height(), 1));
+    if shown().all(plain) && !matches!(room, Some(None)) {
         let edges = Mask::from_pixmap(cover.as_ref(), tiny_skia::MaskType::Alpha);
         for p in shown() {
             if let PaintKind::Solid { color } = p.kind
                 && let Some(color) = tiny_skia::Color::from_rgba(color.r, color.g, color.b, color.a * p.opacity.clamp(0.0, 1.0))
             {
-                ctx.fill_levels(pix, place, &edges, color);
+                if adds(p)
+                    && let Some(mut alone) = Pixmap::new(cover.width(), cover.height())
+                {
+                    crate::levels::fill(&mut alone, (0, 0), &edges, color, tiny_skia::BlendMode::SourceOver);
+                    ctx.lay(pix, place, &alone, 1.0, p.blend);
+                } else {
+                    ctx.fill_levels(pix, place, &edges, color);
+                }
             }
         }
         return true;
@@ -2897,9 +2922,9 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 && clips
                 && !n.children.is_empty()
                 && !n.hides_contents()
-                // What adds up on fills that do is cut before that. (Inner shadows go over what the frame holds.)
+                // What adds up over a fill that blends is cut before that. (Inner shadows go over what the frame holds.)
                 && (surface.inner.is_some()
-                    || !n.fills.iter().any(adds)
+                    || !n.fills.iter().any(|f| f.visible && f.opacity > 0.0 && !matches!(f.blend, BlendMode::Normal | BlendMode::PassThrough))
                     || !n.children.iter().filter_map(|c| doc.node(*c)).any(|c| adds_up(doc, c, 0)))
                 && (!(strokes_under && n.has_visible_stroke()) || border == Some(Border::Together))
                 && n.fills.iter().any(|f| f.visible)
@@ -2930,7 +2955,23 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     fill_outline(ctx, pix, n, &n.fills, path, *rule, xf);
                 }
             };
+            let by_layer = |p: &mut Pixmap, at: Affine, whole: &Pixmap, (below, place): (&Pixmap, (i32, i32)), clip: &Mask| {
+                let mut cut = clip.clone();
+                let mut inside = clip.clone();
+                inside.data_mut().iter_mut().filter(|v| **v < 255).for_each(|v| *v = 0);
+                let all = Under { replaces: true, ..Under::new(below, place, ctx.under) };
+                let under = Under { clip: Some(&inside), replaces: true, ..Under::new(whole, (0, 0), Some(&all)) };
+                let edge = crate::steps::Cut::take(&mut cut, (0, 0), Some(&under), ctx.cut);
+                draw_children(&Ctx { under: Some(&under), cut: Some(&edge), ..*ctx }, p, n, at, depth);
+            };
+            let own_blends =
+                || n.fills.iter().any(|f| f.visible && f.opacity > 0.0 && !matches!(f.blend, BlendMode::Normal | BlendMode::PassThrough));
+            let adding = with_contents
+                && border != Some(Border::Together)
+                && own_blends()
+                && n.children.iter().filter_map(|c| doc.node(*c)).any(|c| adds_up(doc, c, 0));
             let surface = Surface {
+                by_layer: adding.then_some(&by_layer),
                 contents: (with_contents || border == Some(Border::Together)).then_some(&contents),
                 apart: each,
                 each: (with_contents && !together).then_some(&fills_alone),

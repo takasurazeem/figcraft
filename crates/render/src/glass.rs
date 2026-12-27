@@ -958,22 +958,26 @@ fn toned(g: &Glass, [r, green, b, a]: [f32; 4]) -> [f32; 4] {
 }
 
 /// How far in from the edge the lens of a glass that pulls starts (document units).
-const PULL_INSET: f64 = 0.5;
+const PULL_INSET: f64 = 0.475;
 
 /// How steep the lens of a glass that pulls is at its edge.
 const PULL_SLOPE: f32 = 1.194;
 
 /// How much further dispersion 1 moves the red of a glass that pulls, as a share of its pull.
-const PULL_RED: f32 = 0.14;
+const PULL_RED: f32 = 0.12;
 
 /// How much less it moves the blue.
 const PULL_BLUE: f32 = 0.055;
 
-/// How far a glass that pulls moves the backdrop at coverage `m` of its blurred outline, as a share
-/// of the furthest: `slope × (1 − m)` over the length of that slope, as a lens' normal leans.
-fn pull_at(m: f32) -> f32 {
-    let of = |s: f32| s / (1.0 + s * s).sqrt();
-    of(PULL_SLOPE * (1.0 - m)) / of(PULL_SLOPE * 0.5)
+/// The softest edge its lens has, and what blurs every one a little more, in pixels.
+const PULL_SOFT: (f64, f64) = (1.0, 0.385);
+
+/// How far a glass that pulls moves the backdrop at coverage `m` of its blurred outline, `far` out from the middle in halves
+/// of its size, for each such half and as a share of the furthest at the middle of an edge: a lens leans by
+/// `slope × far × (1 − m)`, and its normal by that over the length of the lean.
+fn pull_at(m: f32, far: f32) -> f32 {
+    let by = |m: f32, far: f32| PULL_SLOPE * (1.0 - m) / (1.0 + (PULL_SLOPE * far * (1.0 - m)).powi(2)).sqrt();
+    by(m, far) / by(0.5, 1.0)
 }
 
 /// The coverage `cov` blurred by a Gaussian of `sigma` pixels, in a `w` × `h` window `m` in from its
@@ -1108,7 +1112,7 @@ fn on_own_pixels(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
 /// (`depth`) is missing there.
 fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
     let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, .. } = frame;
-    let sigma = (g.depth * scale).clamp(0.05, 200.0);
+    let sigma = (g.depth * scale).clamp(PULL_SOFT.0, 200.0).hypot(PULL_SOFT.1);
     let m = (3.5 * sigma).ceil() as u32 + 1;
     let shapes = std::slice::from_ref(shape);
     let cut = spread_alpha(shapes, 0.0, xf, w, h, true)?;
@@ -1138,8 +1142,8 @@ fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
                     continue;
                 }
                 let at = inv * Point::new(x as f64 + 0.5, y as f64 + 0.5);
-                let by = most * f64::from(pull_at(soft.get(i).copied().unwrap_or(1.0)));
                 let out = ((at.x - centre.x) / half.0, (at.y - centre.y) / half.1);
+                let by = most * f64::from(pull_at(soft.get(i).copied().unwrap_or(1.0), out.0.hypot(out.1) as f32));
                 let (lx, ly) = (-out.0 * by, -out.1 * by);
                 let (bx, by) = (x as f32 + pad as f32 + 0.5, y as f32 + pad as f32 + 0.5);
                 // A stretched layer is moved further than what was read round it: no further than that.
@@ -1256,6 +1260,19 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A glass that pulls leans by how far out a pixel is as well: in a corner, further out than the middle of an edge, the
+    /// pull grows less than that, and near the middle its share of the way is larger.
+    #[test]
+    fn the_pull_leans_by_how_far_out_it_is() {
+        let pull = |m: f32, far: f32| far * pull_at(m, far);
+        assert!((pull(0.5, 1.0) - 1.0).abs() < 1e-6);
+        // 0.597 × far over the length of that lean, by the same at the middle of an edge.
+        for (far, want) in [(0.5, 0.5575), (std::f32::consts::SQRT_2, 1.2582)] {
+            assert!((pull(0.5, far) - want).abs() < 1e-3, "{far}: {}", pull(0.5, far));
+        }
+        assert_eq!(pull(1.0, 1.0), 0.0);
+    }
 
     /// The bend at depth 20, refraction 0.8 and a 1-unit bevel, x units in from the edge: the
     /// reference profile's values.

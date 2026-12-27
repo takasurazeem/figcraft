@@ -853,3 +853,23 @@ fn trak_without_stat_is_no_tracking() {
     let face = Face::from_bytes(FontBytes::Shared(std::sync::Arc::new(bytes)), 0, None, None).unwrap();
     assert_eq!(face.tracking(16.0), 0.0);
 }
+
+/// A variable font moves its points by parts of a font unit: they aren't rounded to whole ones, as those of the instance the
+/// font holds are. Needs one: macOS's or Windows' system font.
+#[test]
+fn a_variation_moves_points_by_parts_of_a_unit() {
+    let Some(bytes) = ["/System/Library/Fonts/SFNS.ttf", "C:/Windows/Fonts/SegUIVar.ttf"].iter().find_map(|p| std::fs::read(p).ok()) else {
+        return;
+    };
+    let face = Face::from_bytes(FontBytes::Shared(std::sync::Arc::new(bytes)), 0, None, None).unwrap();
+    let parts = |weight: Option<f64>| {
+        let values = |w: f64| face.axes.iter().map(|a| if a.tag == "wght" { w } else { a.default }).collect::<Vec<_>>();
+        let coords = weight.map_or_else(Default::default, |w| face.coords(&values(w)));
+        let path = face.outline_at(face.glyph_for('7'), &coords);
+        let points = path.elements().iter().filter_map(figcraft_geom::kurbo::PathEl::end_point);
+        points.filter(|p| (p.x - p.x.round()).abs() > 0.05 || (p.y - p.y.round()).abs() > 0.05).count()
+    };
+    assert_eq!(parts(None), 0);
+    // Several, as one weight may happen to fall on whole units.
+    assert!([510.0, 590.0, 700.0].into_iter().any(|w| parts(Some(w)) > 0));
+}

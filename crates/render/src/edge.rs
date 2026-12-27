@@ -21,6 +21,10 @@ pub(crate) type Back<'a> = (&'a Pixmap, Option<&'a Pixmap>);
 /// the given place of the one below, and goes back there through the mask.
 pub(crate) type Contents<'a> = &'a dyn Fn(&mut Pixmap, Affine, &Pixmap, (i32, i32), &Mask);
 
+/// Draws what a frame clips onto its pixels as they are (placed by the transform), each layer cut by the mask, over what they
+/// are uncut, which is what blurs in it see, at the given place of the pixmap below.
+pub(crate) type ByLayer<'a> = &'a dyn Fn(&mut Pixmap, Affine, &Pixmap, (&Pixmap, (i32, i32)), &Mask);
+
 /// What a layer paints besides its fills, within the same outline.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Surface<'a> {
@@ -35,6 +39,8 @@ pub(crate) struct Surface<'a> {
     pub apart: bool,
     /// Draws the fills and what lies under them as without contents, where each of them meets the edge on its own.
     pub each: Option<&'a dyn Fn(&mut Pixmap)>,
+    /// Draws the contents for the pixels along the edge, where some of them add up no further than white or black.
+    pub by_layer: Option<ByLayer<'a>>,
     /// The image all this ends up on ([`Image`]).
     pub on: Option<Image>,
 }
@@ -141,6 +147,12 @@ impl Surface<'_> {
                 }
             }
             let was = drawn.clone();
+            let by_layer = self.by_layer.and_then(|draw| {
+                let _held = crate::layer_budget::Held::take(area.width(), area.height(), 1)?;
+                let mut on = copy(pix, area)?;
+                draw(&mut on, at, &was, (pix, (x, y)), &clip());
+                Some(on)
+            });
             contents(&mut drawn, at, pix, (x, y), &clip());
             let (w, stride) = (area.width() as usize, pix.width() as usize);
             let rows = pix.data_mut().as_chunks_mut::<4>().0.chunks_exact_mut(stride).skip(y as usize);
@@ -153,6 +165,18 @@ impl Surface<'_> {
                         // Over what the edge left of the fills, or, cut with them, in their place.
                         let b = if self.each.is_some() { *to } else { *b };
                         *to = std::array::from_fn(|i| ((u32::from(b[i]) * (255 - c) + u32::from(d[i]) * c + 127) / 255) as u8);
+                    }
+                }
+            }
+            if let Some(cut) = by_layer {
+                let rows = pix.data_mut().as_chunks_mut::<4>().0.chunks_exact_mut(stride).skip(y as usize);
+                for (row, (cut, cover)) in
+                    rows.zip(cut.data().as_chunks::<4>().0.chunks_exact(w).zip(cover.data().as_chunks::<4>().0.chunks_exact(w)))
+                {
+                    for ((to, from), c) in row.iter_mut().skip(x as usize).zip(cut).zip(cover) {
+                        if !matches!(alpha(c), 0 | 255) {
+                            *to = *from;
+                        }
                     }
                 }
             }

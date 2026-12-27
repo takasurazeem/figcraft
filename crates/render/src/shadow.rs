@@ -173,13 +173,77 @@ fn band(path: &BezPath, rule: FillRule, half: f64, shrink: bool, res: f32) -> Op
         line_cap: tiny_skia::LineCap::Butt,
         ..Default::default()
     };
-    let made = ts_path(simplified.as_ref().unwrap_or(path)).and_then(|p| p.stroke(&stroke, res)).map(Arc::new);
+    let made = if shrink {
+        ts_path(simplified.as_ref().unwrap_or(path)).and_then(|p| p.stroke(&stroke, res))
+    } else {
+        // A hole grows shut from its edge: its corners don't reach out through what is round it.
+        let (rest, holes) = without_round_holes(path, rule);
+        let round = tiny_skia::Stroke { line_join: tiny_skia::LineJoin::Round, ..stroke.clone() };
+        let bands = [(rest, stroke), (holes, round)].map(|(p, stroke)| ts_path(&p).and_then(|p| p.stroke(&stroke, res)));
+        let mut both = tiny_skia::PathBuilder::new();
+        bands.iter().flatten().for_each(|b| both.push_path(b));
+        both.finish()
+    };
+    let made = made.map(Arc::new);
     let mut c = band_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.len() > 1024 {
         c.clear();
     }
     c.insert(key, made.clone());
     made
+}
+
+/// `path` in two: what isn't, and what is, the outline of a hole whose corners turn one way only, as a counter in a letter's do.
+fn without_round_holes(path: &BezPath, rule: FillRule) -> (BezPath, BezPath) {
+    let contours = figcraft_geom::split_subpaths(path);
+    let (mut rest, mut holes) = (BezPath::new(), BezPath::new());
+    if contours.len() < 2 {
+        return (path.clone(), holes);
+    }
+    for c in contours {
+        let to = if is_round_hole(path, rule, &c) { &mut holes } else { &mut rest };
+        to.extend(c);
+    }
+    (rest, holes)
+}
+
+/// The least turn (radians) that is a corner, not a part of a curve.
+const CORNER: f64 = 0.3;
+
+/// Whether contour `c` of `path` is the outline of a hole in it and its corners turn one way only.
+fn is_round_hole(path: &BezPath, rule: FillRule, c: &BezPath) -> bool {
+    use figcraft_geom::kurbo::PathEl;
+    let mut points: Vec<figcraft_geom::Point> = Vec::new();
+    figcraft_geom::kurbo::flatten(c.iter(), 0.05, |el| {
+        if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el
+            && points.last().is_none_or(|q| q.distance(p) > 1e-6)
+        {
+            points.push(p);
+        }
+    });
+    if points.len() > 1 && points.first().zip(points.last()).is_some_and(|(a, b)| a.distance(*b) <= 1e-6) {
+        points.pop();
+    }
+    let turn = figcraft_geom::kurbo::Shape::area(c).signum();
+    let next = |i: usize| points.get(i % points.len()).copied().unwrap_or_default();
+    // How far it turns the other way: a curve does, a little at a time.
+    let bends = |i: usize| {
+        let (a, b) = (next(i + 1) - next(i), next(i + 2) - next(i + 1));
+        -(a.cross(b).atan2(a.dot(b)) * turn)
+    };
+    let one_way = points.len() > 2 && (0..points.len()).all(|i| bends(i) < CORNER);
+    // Just inside it, beside the middle of its longest side.
+    let longest = (0..points.len()).max_by(|a, b| next(*a).distance(next(a + 1)).total_cmp(&next(*b).distance(next(b + 1))));
+    let inside = longest.map(|i| {
+        let (a, b) = (next(i), next(i + 1));
+        let along = (b - a) / a.distance(b).max(1e-9);
+        a.midpoint(b) + figcraft_geom::kurbo::Vec2::new(-along.y, along.x) * (turn * 1e-3)
+    });
+    one_way
+        && inside.is_some_and(|p| {
+            let winds = figcraft_geom::kurbo::Shape::winding(path, p);
+            figcraft_geom::kurbo::Shape::winding(c, p) != 0 && if rule == FillRule::EvenOdd { winds % 2 == 0 } else { winds == 0 }
+        })
 }
 
 fn white(blend: tiny_skia::BlendMode) -> tiny_skia::Paint<'static> {
@@ -315,6 +379,13 @@ fn spread_by(outlines: &[Outline], spread: f64, xf: Affine, (w, h): (u32, u32), 
         && let Some(tp) = ts_path(&grown)
     {
         draw(&mut p, Exact { on, ..Exact::new(&tp, &grown, xf) }, &fill, *rule, t, true);
+        if let Ok(d) = std::env::var("DBGP") {
+            static K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let k = K.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::fs::write(format!("{d}/{k}_{}x{}_{spread}.rgba", p.width(), p.height()), p.data());
+            let _ = std::fs::write(format!("{d}/{k}.svg"), grown.to_svg());
+            let _ = std::fs::write(format!("{d}/{k}_o.svg"), path.to_svg());
+        }
         return Some(p);
     }
     for (path, rule) in outlines {
@@ -962,4 +1033,27 @@ pub fn outline_drop_shadow(
         fx::tint(&mut out, color4(s.color), Some(shade));
     }
     Some((out, (x0, y0)))
+}
+
+#[cfg(test)]
+mod hole_tests {
+    use super::*;
+
+    /// A shape with a pointed hole grows by as much over it as beside it: the hole's point doesn't come out at the top.
+    #[test]
+    fn a_pointed_hole_does_not_grow_through_the_shape() {
+        // A box from 40 to 160, with a triangle in it that points up, its tip 16 under the top.
+        let path = BezPath::from_svg("M40 40 H160 V160 H40 Z M100 56 L77 120 L123 120 Z").unwrap();
+        for rule in [FillRule::EvenOdd, FillRule::Winding] {
+            let p = cast_alpha(&[(path.clone(), rule)], 20.0, Affine::IDENTITY, 200, 200, System::from(false), false).unwrap();
+            let top = |x: u32| (0..200).find(|y| p.pixel(x, *y).unwrap().alpha() > 0);
+            assert_eq!([60, 100, 140].map(top), [Some(20); 3], "{rule:?}");
+        }
+        // One of its corners the other way stays pointed: it grows into the hole.
+        assert!(!is_round_hole(
+            &BezPath::from_svg("M0 0 H90 V90 H0 Z M20 20 L45 40 L70 20 V70 H20 Z").unwrap(),
+            FillRule::EvenOdd,
+            &BezPath::from_svg("M20 20 L45 40 L70 20 V70 H20 Z").unwrap()
+        ));
+    }
 }

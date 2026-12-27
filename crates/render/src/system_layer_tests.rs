@@ -112,29 +112,123 @@ fn a_shadow_crosses_an_edge_in_whole_levels() {
     assert_eq!(across, [255, 253, 236, 175, 80, 19, 2, 0, 0, 0]);
 }
 
-/// What is blurred behind a layer in a group with a blend mode of its own is only what the group holds: at the edge of a
-/// covered blur nothing of the page is added to the page.
+/// A blur in a group with a blend mode of its own sees the page as one outside does. Covered by an opaque fill, nothing of it
+/// shows, not even where the edge cuts a pixel.
 #[test]
-fn a_blur_in_a_blended_group_does_not_see_the_page() {
-    let shown = |radius: f64, below: bool| {
+fn a_blur_in_a_blended_group_shows_the_page_unless_it_is_covered() {
+    let shown = |radius: f64, covered: bool| {
         let (mut d, page) = page();
-        let blue = Color { r: 0.1, g: 0.1, b: 0.5, a: 1.0 };
+        let blue = Color { r: 0.1, g: 0.1, b: 0.4, a: 1.0 };
         shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], blue);
         let group = d.create(page, NodeKind::Group, "Group", 0.0, 0.0, 60.0, 60.0).unwrap();
         d.get_mut(group).unwrap().blend = figcraft_color::BlendMode::PlusLighter;
-        if below {
-            shape(&mut d, group, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], blue);
-        }
-        let id = d.create(group, NodeKind::Rectangle, "Blur", 10.0, 10.0, 40.0, 40.0).unwrap();
+        let id = shape(&mut d, group, NodeKind::Rectangle, [10.5, 10.0, 40.0, 40.0], Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 });
         let n = d.get_mut(id).unwrap();
-        n.fills.clear();
+        if !covered {
+            n.fills.clear();
+        }
         n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(radius)), visible: true }];
-        let px = crate::render_node(&d, page, 1.0).unwrap().pixel(30, 30).unwrap();
-        (px.red(), px.blue())
+        let pix = crate::render_node(&d, page, 1.0).unwrap();
+        [10, 30].map(|x| pix.pixel(x, 30).map(|p| (p.red(), p.blue())).unwrap())
     };
     // At full size and at half.
     for radius in [8.0, 24.0] {
-        assert_eq!(shown(radius, false), (26, 128), "{radius}");
-        assert!(shown(radius, true).1 > 250, "{radius}: what the group holds is seen");
+        assert_eq!(shown(radius, false)[1], (52, 204), "{radius}: the page twice");
+        // Half of the fill's grey on the page, and no more blue than that.
+        let [(red, blue), inside] = shown(radius, true);
+        assert_eq!(inside, (77, 153), "{radius}");
+        assert_eq!(blue - 102, red - 26, "{radius}: only grey is added");
+    }
+}
+
+/// A border that adds up no further than white takes its share of a pixel before it does: over half a pixel's worth of
+/// alpha, half a pixel of it makes a whole one.
+#[test]
+fn a_border_that_adds_up_is_cut_first() {
+    let (mut d, page) = page();
+    let half = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.5 };
+    shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], half);
+    let id = shape(&mut d, page, NodeKind::Rectangle, [10.5, 10.0, 40.0, 40.0], half);
+    let n = d.get_mut(id).unwrap();
+    n.fills.clear();
+    n.strokes = vec![Paint::solid(Color::WHITE)];
+    n.strokes[0].blend = figcraft_color::BlendMode::PlusDarker;
+    (n.stroke.weight, n.stroke.align) = (2.0, figcraft_doc::StrokeAlign::Inside);
+    let alpha = drawn(&d, page).pixel(10, 30).unwrap().alpha();
+    assert!(alpha >= 254, "{alpha}, where covering half of it with the whole would leave 191");
+}
+
+/// A frame that clips is finished on its own if only its inner shadows blend, unless a fill of its own does, even one that
+/// isn't exported: a shadow that adds light then lies on nothing, and shows as it is.
+#[test]
+fn a_clipping_frame_with_a_blended_inner_shadow_is_finished_on_its_own() {
+    let shown = |fill: Option<bool>| {
+        let (mut d, page) = page();
+        shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 });
+        let id = d.create(page, NodeKind::Frame, "Frame", 10.0, 10.0, 40.0, 40.0).unwrap();
+        let grey = Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 };
+        let light =
+            Shadow { color: grey, offset: (0.0, 4.0), radius: 0.0, spread: 0.0, blend: figcraft_color::BlendMode::PlusLighter, ..Shadow::default() };
+        let n = d.get_mut(id).unwrap();
+        n.clip = true;
+        n.fills.clear();
+        if let Some(exported) = fill {
+            n.fills = vec![Paint { blend: figcraft_color::BlendMode::Screen, show_in_export: exported, opacity: 0.0, ..Paint::solid(Color::BLACK) }];
+        }
+        n.effects = vec![Effect { kind: EffectKind::InnerShadow(light), visible: true }];
+        shape(&mut d, id, NodeKind::Rectangle, [10.0, 20.0, 10.0, 10.0], Color::BLACK);
+        crate::render_node(&d, page, 1.0).unwrap().pixel(30, 12).unwrap().red()
+    };
+    assert_eq!(shown(None), 51);
+    assert_eq!(shown(Some(false)), 179, "a fill that blends keeps it open");
+}
+
+/// On a glass with light, the inner shadows of a frame come to one layer first, whose edge cuts it once; a shape's go on the glass
+/// one by one, and a black one that screens leaves it as it is.
+#[test]
+fn a_lit_glass_frame_puts_its_inner_shadows_together() {
+    let shown = |kind: NodeKind| {
+        let (mut d, page) = page();
+        shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 });
+        let id = d.create(page, kind, "Glass", 10.0, 10.0, 40.0, 40.0).unwrap();
+        let black = Shadow { color: Color::BLACK, offset: (0.0, 6.0), radius: 0.0, blend: figcraft_color::BlendMode::Screen, ..Shadow::default() };
+        let glass = figcraft_doc::Glass { pull: true, frost: 0.0, refraction: 0.0, ..figcraft_doc::Glass::default() };
+        let n = d.get_mut(id).unwrap();
+        n.fills.clear();
+        n.effects = [EffectKind::InnerShadow(black), EffectKind::Glass(glass)].map(|kind| Effect { kind, visible: true }).into();
+        drawn(&d, page).pixel(30, 13).unwrap().red()
+    };
+    assert!(shown(NodeKind::Rectangle) > 100, "{}", shown(NodeKind::Rectangle));
+    assert_eq!(shown(NodeKind::Frame), 0);
+}
+
+/// In a clipping frame whose fill blends, what a layer adds up is cut by the edge before that, with a blurred backdrop under it
+/// and inner shadows on the frame as without: two thirds of a pixel of white on it make it white.
+#[test]
+fn what_adds_up_over_a_fill_that_blends_is_cut_first() {
+    let shown = |blurs: bool, shadowed: bool| {
+        let (mut d, page) = page();
+        shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], Color { r: 0.6, g: 0.6, b: 0.6, a: 1.0 });
+        let frame = d.create(page, NodeKind::Frame, "Frame", 10.0 + 1.0 / 3.0, 10.0, 40.0, 40.0).unwrap();
+        let n = d.get_mut(frame).unwrap();
+        n.clip = true;
+        n.fills = vec![Paint { blend: figcraft_color::BlendMode::Luminosity, opacity: 0.1, ..Paint::solid(Color::WHITE) }];
+        if shadowed {
+            // One that doesn't reach the left side.
+            let light =
+                Shadow { color: Color::BLACK, offset: (0.0, 4.0), radius: 0.0, blend: figcraft_color::BlendMode::PlusLighter, ..Shadow::default() };
+            n.effects = vec![Effect { kind: EffectKind::InnerShadow(light), visible: true }];
+        }
+        let id = shape(&mut d, frame, NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], Color::WHITE);
+        let n = d.get_mut(id).unwrap();
+        n.fills[0].blend = figcraft_color::BlendMode::PlusLighter;
+        if blurs {
+            n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(8.0)), visible: true }];
+        }
+        crate::render_node(&d, page, 1.0).unwrap().pixel(10, 30).unwrap().red()
+    };
+    // Cut last, it would be 153 and two thirds of the way to 255: 221.
+    for (blurs, shadowed) in [(false, false), (true, false), (false, true), (true, true)] {
+        assert_eq!(shown(blurs, shadowed), 255, "a blur: {blurs}, an inner shadow: {shadowed}");
     }
 }

@@ -338,7 +338,9 @@ impl Face {
         if let Ok(f) = skrifa::FontRef::from_index(self.bytes.data(), self.index)
             && let Some(g) = f.outline_glyphs().get(GlyphId::new(gid))
         {
-            let _ = g.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::new(coords)), &mut pen);
+            // Unscaled, what a variable font moves its points by is rounded to whole units.
+            let size = if coords.is_empty() { Size::unscaled() } else { Size::new(self.upem as f32) };
+            let _ = g.draw(DrawSettings::unhinted(size, LocationRef::new(coords)), &mut pen);
         }
         let p = Arc::new(pen.0);
         let mut cache = self.outlines.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
