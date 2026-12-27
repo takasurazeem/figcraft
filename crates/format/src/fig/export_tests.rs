@@ -87,6 +87,7 @@ fn effect(r: &mut Lcg) -> Effect {
         spread: r.f(-2.0, 2.0),
         blend: r.pick(&BLENDS),
         show_behind: r.chance(30),
+        from_outline: false,
     };
     let blur = |r: &mut Lcg| {
         let mut b = Blur { radius: r.f(1.0, 10.0), ..Blur::default() };
@@ -856,6 +857,21 @@ fn a_fill_hidden_from_exports_is_written_with_a_warning() {
 }
 
 #[test]
+fn a_shadow_cast_from_the_outline_is_written_with_a_warning() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let mut warns = |from_outline, visible| {
+        let s = figcraft_doc::Shadow { from_outline, ..Default::default() };
+        doc.get_mut(r).unwrap().effects = vec![figcraft_doc::Effect { kind: figcraft_doc::EffectKind::DropShadow(s), visible }];
+        export(&doc, None).unwrap().1.iter().any(|w| w.contains("cast from a layer's outline"))
+    };
+    assert!(warns(true, true));
+    assert!(!warns(false, true), "an ordinary shadow is no loss");
+    assert!(!warns(true, false), "nor is a hidden one");
+}
+
+#[test]
 fn a_shader_effect_is_left_out_with_a_warning_and_the_others_kept() {
     let mut doc = Document::new("t");
     let page = doc.first_page().unwrap();
@@ -1009,6 +1025,44 @@ fn written_files_decode_and_list_parents_first() {
     }
 }
 
+/// The written fill and stroke outlines of the one layer of type `kind`.
+fn written_outlines(doc: &Document, kind: &str) -> Vec<Vec<u8>> {
+    let (bytes, _) = export(doc, None).unwrap();
+    let archive = Archive::open(&bytes).unwrap();
+    let (schema, message) = decode_canvas(&archive.canvas).unwrap();
+    let msg = schema.decode_message(schema.find("Message").unwrap(), &message).unwrap();
+    let blobs = msg.get("blobs").unwrap().list();
+    let changes = msg.get("nodeChanges").unwrap().list();
+    let nc = changes.iter().find(|nc| nc.get("type").and_then(Kv::str) == Some(kind)).unwrap();
+    ["fillGeometry", "strokeGeometry"]
+        .iter()
+        .map(|key| {
+            let paths = nc.get(key).map(Kv::list).unwrap_or_default();
+            let blob = paths.first().unwrap_or_else(|| panic!("{key} is written")).get("commandsBlob").unwrap().f64().unwrap() as usize;
+            blobs[blob].get("bytes").and_then(Kv::bytes).unwrap().to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn a_border_is_written_along_corners_smoothed_by_side() {
+    let mut doc = Document::new("capsule");
+    let page = doc.first_page().unwrap();
+    let id = doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 40.0).unwrap();
+    let n = doc.node_mut(id).unwrap();
+    (n.fills, n.strokes) = (vec![Paint::solid(Color::WHITE)], vec![Paint::solid(Color::BLACK)]);
+    (n.stroke.weight, n.stroke.align) = (2.0, StrokeAlign::Inside);
+    (n.corners.radii, n.corners.smoothing) = ([20.0; 4], 0.6);
+    for by_side in [false, true] {
+        doc.node_mut(id).unwrap().corners.smooth_by_side = by_side;
+        let written = written_outlines(&doc, "ROUNDED_RECTANGLE");
+        assert!(
+            written[1].len() > written[0].len() && written[1].starts_with(&written[0]),
+            "by side {by_side}: the border's outer edge is the shape's"
+        );
+    }
+}
+
 #[test]
 fn closed_vector_geometry_is_written_with_its_corner_smoothing() {
     // A closed vector with rounded points: its written fill and stroke outlines take the layer's
@@ -1021,24 +1075,7 @@ fn closed_vector_geometry_is_written_with_its_corner_smoothing() {
     }
     let id = doc.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id).unwrap().strokes = vec![Paint::solid(Color::BLACK)];
-    // The vector's written fill and stroke outlines.
-    let outlines = |doc: &Document| -> Vec<Vec<u8>> {
-        let (bytes, _) = export(doc, None).unwrap();
-        let archive = Archive::open(&bytes).unwrap();
-        let (schema, message) = decode_canvas(&archive.canvas).unwrap();
-        let msg = schema.decode_message(schema.find("Message").unwrap(), &message).unwrap();
-        let blobs = msg.get("blobs").unwrap().list();
-        let changes = msg.get("nodeChanges").unwrap().list();
-        let nc = changes.iter().find(|nc| nc.get("type").and_then(Kv::str) == Some("VECTOR")).unwrap();
-        ["fillGeometry", "strokeGeometry"]
-            .iter()
-            .map(|key| {
-                let paths = nc.get(key).map(Kv::list).unwrap_or_default();
-                let blob = paths.first().unwrap_or_else(|| panic!("{key} is written")).get("commandsBlob").unwrap().f64().unwrap() as usize;
-                blobs[blob].get("bytes").and_then(Kv::bytes).unwrap().to_vec()
-            })
-            .collect()
-    };
+    let outlines = |doc: &Document| written_outlines(doc, "VECTOR");
     let plain = outlines(&doc);
     doc.node_mut(id).unwrap().corners.smoothing = 0.6;
     let smoothed = outlines(&doc);

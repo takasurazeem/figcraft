@@ -588,11 +588,25 @@ pub struct Shadow {
     /// Drop shadows only: show behind transparent areas of the layer.
     #[serde(alias = "showBehind")]
     pub show_behind: bool,
+    /// Drop shadows only: cast from the layer's own outline, filled solid, as Sketch does: at full
+    /// strength under a translucent fill, without what a frame's children paint past it, with the
+    /// spread whether or not the frame clips them, and moved by fractions of a pixel too. Set for
+    /// imported layers; a layer with no outline of its own (a group) casts from its pixels.
+    #[serde(alias = "fromOutline", skip_serializing_if = "std::ops::Not::not")]
+    pub from_outline: bool,
 }
 
 impl Default for Shadow {
     fn default() -> Self {
-        Self { color: Color::new(0.0, 0.0, 0.0, 0.25), offset: (0.0, 4.0), radius: 4.0, spread: 0.0, blend: BlendMode::Normal, show_behind: false }
+        Self {
+            color: Color::new(0.0, 0.0, 0.0, 0.25),
+            offset: (0.0, 4.0),
+            radius: 4.0,
+            spread: 0.0,
+            blend: BlendMode::Normal,
+            show_behind: false,
+            from_outline: false,
+        }
     }
 }
 
@@ -886,11 +900,40 @@ pub struct Glass {
     /// (1; on a ring or an L, whose centre lies outside the shape, an inner edge bends towards the
     /// hole, as the reference tool's does).
     pub splay: f64,
+    /// How colourful the backdrop is through the glass: 1 as it is, 0 greys, above 1 more so
+    /// (0–[`Self::MAX_SATURATION`]).
+    #[serde(skip_serializing_if = "is_one")]
+    pub saturation: f64,
+    /// Added to each of the backdrop's channels (-1–1): 0 leaves it as it is.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub brightness: f64,
+    /// The backdrop is drawn towards the centre of the layer's bounds, the more the further from it,
+    /// instead of in from the nearest edge: as the lens of the system whose file a page came from
+    /// draws it. `refraction` is then a share of [`Self::PULL`] and `depth` how soft the lens' edge
+    /// is (the deviation of a Gaussian).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pull: bool,
+}
+
+/// A saturation that changes nothing, which isn't saved.
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
 }
 
 impl Default for Glass {
     fn default() -> Self {
-        Self { light_angle: -45.0, light_intensity: 0.8, refraction: 0.8, depth: 20.0, dispersion: 0.5, frost: 4.0, splay: 0.0 }
+        Self {
+            light_angle: -45.0,
+            light_intensity: 0.8,
+            refraction: 0.8,
+            depth: 20.0,
+            dispersion: 0.5,
+            frost: 4.0,
+            splay: 0.0,
+            saturation: 1.0,
+            brightness: 0.0,
+            pull: false,
+        }
     }
 }
 
@@ -904,6 +947,8 @@ fn wrap_degrees(deg: f64) -> f64 {
 impl Glass {
     /// The most frost a glass takes, as the reference tool's Frost field (0–100).
     pub const MAX_FROST: f64 = 100.0;
+    /// The most saturation a glass takes.
+    pub const MAX_SATURATION: f64 = 4.0;
 
     /// The fields a variable binds on a glass effect (`effects/<i>/<field>`), see [`Self::set_bound`].
     pub const BOUND_FIELDS: [&'static str; 7] = ["lightAngle", "lightIntensity", "refraction", "depth", "dispersion", "radius", "splay"];
@@ -939,12 +984,19 @@ impl Glass {
             light_angle: ok(self.light_angle, d.light_angle, -3600.0, 3600.0),
             light_intensity: ok(self.light_intensity, d.light_intensity, 0.0, 1.0),
             refraction: ok(self.refraction, d.refraction, 0.0, 1.0),
-            depth: ok(self.depth, d.depth, 1.0, 1000.0),
+            depth: ok(self.depth, d.depth, if self.pull { 0.01 } else { 1.0 }, 1000.0),
             dispersion: ok(self.dispersion, d.dispersion, 0.0, 1.0),
             frost: ok(self.frost, d.frost, 0.0, Self::MAX_FROST),
             splay: ok(self.splay, d.splay, 0.0, 1.0),
+            saturation: ok(self.saturation, d.saturation, 0.0, Self::MAX_SATURATION),
+            brightness: ok(self.brightness, d.brightness, -1.0, 1.0),
+            pull: self.pull,
         }
     }
+
+    /// How far a glass that pulls ([`Self::pull`]) of `refraction` 1 moves the backdrop at the middle
+    /// of an edge, in document units.
+    pub const PULL: f64 = 58.8;
 
     /// How far `dispersion` splits the colour channels, as a share of the bend: at full dispersion
     /// red moves up to this much further and blue as much less. Matched to the reference tool:
@@ -957,6 +1009,10 @@ impl Glass {
     /// [`Self::DISPERSION_SPREAD`] × `dispersion` times that again.
     pub fn max_bend(&self) -> f64 {
         let g = self.sanitized();
+        if g.pull {
+            // At most half as far again as at the middle of an edge, both ways at once in a corner.
+            return g.refraction * Self::PULL * 2.2 * (1.0 + Self::DISPERSION_SPREAD * g.dispersion);
+        }
         g.refraction * g.depth * (1.0 + Self::DISPERSION_SPREAD * g.dispersion)
     }
 }
@@ -1005,11 +1061,14 @@ pub struct Blur {
     /// Progressive: where the ramp ends, in the layer's unit box.
     #[serde(alias = "endOffset")]
     pub end: (f64, f64),
+    /// How colourful what a background blur blurs is: 1 leaves it, 0 is grey.
+    #[serde(skip_serializing_if = "is_one")]
+    pub saturation: f64,
 }
 
 impl Default for Blur {
     fn default() -> Self {
-        Self { radius: 4.0, blur_type: BlurType::Uniform, start_radius: 0.0, start: (0.5, 0.0), end: (0.5, 1.0) }
+        Self { radius: 4.0, blur_type: BlurType::Uniform, start_radius: 0.0, start: (0.5, 0.0), end: (0.5, 1.0), saturation: 1.0 }
     }
 }
 
@@ -1038,6 +1097,7 @@ impl Blur {
             start_radius: radius(self.start_radius),
             start: point(self.start, d.start),
             end: point(self.end, d.end),
+            saturation: if self.saturation.is_finite() { self.saturation.clamp(0.0, 10.0) } else { d.saturation },
         }
     }
 
@@ -1243,6 +1303,10 @@ pub struct Corners {
     pub smoothing: f64,
     #[serde(skip_serializing_if = "figcraft_geom::CornerStyle::is_round")]
     pub style: figcraft_geom::CornerStyle,
+    /// Each side of a round corner is smoothed as far as it has room by itself, as in the app the
+    /// layer came from (set by the `.sketch` import; [`figcraft_geom::rounded_rect_by_side`]).
+    #[serde(skip_serializing_if = "crate::node::is_default")]
+    pub smooth_by_side: bool,
 }
 
 impl Corners {
@@ -1778,6 +1842,9 @@ pub struct ExportSetting {
     #[serde(skip_serializing_if = "is_false")]
     #[serde(alias = "include_bounding_box")]
     pub include_bounding_box: bool,
+    /// PNG, JPG and WebP: leave out the rows and columns at the edges where nothing shows.
+    #[serde(skip_serializing_if = "is_false")]
+    pub trim: bool,
     /// SVG: text as outlines (on) or as `<text>` elements (off).
     #[serde(skip_serializing_if = "is_true")]
     #[serde(alias = "svg_outline_text")]
@@ -1927,6 +1994,7 @@ impl Default for ExportSetting {
             print: PrintSettings::default(),
             contents_only: true,
             include_bounding_box: false,
+            trim: false,
             svg_outline_text: true,
             svg_id_attribute: false,
             svg_simplify_stroke: true,

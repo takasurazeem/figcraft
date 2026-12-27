@@ -185,7 +185,8 @@ impl Exporter<'_> {
         let (w, h) = (view.width, view.height);
         let layer = figcraft_render::render_alone(doc, id, &view, Alone::Plain, self.masking > self.mask_scope)?;
         let xf = view.transform() * world;
-        let caster = shadow::Caster::new(doc, n, &layer, xf, view.scale);
+        // The page has text as vectors, as designed at any zoom.
+        let caster = shadow::Caster::new(doc, n, &layer, xf, view.scale, None);
         let shape = figcraft_render::node_outline(doc, n);
         let mut out = Shadows::default();
         for e in n.effects.iter().filter(|e| e.visible) {
@@ -199,9 +200,9 @@ impl Exporter<'_> {
                     // A group is no outline, and image fills paint their own alpha: the layer's
                     // pixels are what is shaded.
                     let inner = if shadow::inner_from_pixels(doc, n) {
-                        shadow::inner_shadow_of(&layer, view.scale, sh)
+                        shadow::inner_shadow_of(&layer, view.scale, caster.system, sh)
                     } else {
-                        shape.as_ref().and_then(|o| shadow::inner_shadow(o, w, h, xf, view.scale, sh))
+                        shape.as_ref().and_then(|o| shadow::inner_shadow(o, w, h, xf, view.scale, caster.system, sh))
                     };
                     if let Some(p) = inner {
                         out.inner.push(Raster::new(&p, rect, self.ink()));

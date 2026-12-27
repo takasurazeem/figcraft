@@ -146,7 +146,9 @@ fn paint(cx: &mut Ctx, p: &Value) -> Option<Paint> {
             return None;
         }
     };
-    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p), color_alpha, show_in_export: true })
+    // Not in the REST API; the `.sketch` import writes it.
+    let show_in_export = flag(p, "showInExport").unwrap_or(true);
+    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p), color_alpha, show_in_export })
 }
 
 /// Gradient handles are already in the node's unit box (start, end, width), like ours.
@@ -301,6 +303,7 @@ fn effect(cx: &mut Ctx, e: &Value) -> Option<Effect> {
         spread: num(e, "spread").unwrap_or(0.0).clamp(-MAX_SIZE, MAX_SIZE),
         blend: paint_blend(e),
         show_behind: flag(e, "showShadowBehindNode").unwrap_or(false),
+        from_outline: flag(e, "shadowFromOutline").unwrap_or(false),
     };
     let kind = match text(e, "type")? {
         "DROP_SHADOW" => EffectKind::DropShadow(shadow()),
@@ -348,6 +351,9 @@ fn effect(cx: &mut Ctx, e: &Value) -> Option<Effect> {
                     dispersion: num(e, "dispersion").unwrap_or(d.dispersion),
                     frost: len(e, "radius").unwrap_or(d.frost),
                     splay: num(e, "splay").unwrap_or(d.splay),
+                    saturation: num(e, "saturation").unwrap_or(d.saturation),
+                    brightness: num(e, "brightness").unwrap_or(d.brightness),
+                    pull: flag(e, "pull").unwrap_or(false),
                 }
                 .sanitized(),
             )
@@ -371,6 +377,7 @@ fn blur(e: &Value, radius: f64) -> Blur {
         start_radius: len(e, "startRadius").unwrap_or(d.start_radius),
         start: e.get("startOffset").and_then(vec2).unwrap_or(d.start),
         end: e.get("endOffset").and_then(vec2).unwrap_or(d.end),
+        saturation: num(e, "saturation").unwrap_or(d.saturation),
     }
     .sanitized()
 }
@@ -462,6 +469,7 @@ pub(super) fn corners(v: &Value, c: &mut figcraft_doc::Corners) {
     if let Some(s) = num(v, "cornerSmoothing") {
         c.smoothing = s.clamp(0.0, 1.0);
     }
+    c.smooth_by_side = v.get("cornerSmoothingBySide").and_then(Value::as_bool).unwrap_or(c.smooth_by_side);
     if let Some(style) = v.get("cornerStyle").and_then(|s| serde_json::from_value(s.clone()).ok()) {
         c.style = style;
     }
@@ -740,6 +748,8 @@ pub(super) fn export_settings(v: &Value) -> Vec<ExportSetting> {
                 },
                 suffix: clip_str(text(e, "suffix").unwrap_or("")).to_string(),
                 format: text(e, "format").and_then(ExportFormat::from_ext).unwrap_or_default(),
+                // Not in the REST API; the `.sketch` import writes it.
+                trim: flag(e, "trim").unwrap_or(false),
                 ..Default::default()
             }
         })

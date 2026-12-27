@@ -597,6 +597,7 @@ impl Document {
                 prototype: Default::default(),
                 opening: false,
                 audio: Default::default(),
+                system_drawing: false,
             },
             name,
             0.0,
@@ -619,6 +620,13 @@ impl Document {
             cur = n.parent?;
         }
         None
+    }
+
+    /// Whether the page `id` is on is drawn as the system's own graphics draw it: exports start and
+    /// end on whole page pixels, an unpainted frame inside one adds nothing to its size, and boxes that
+    /// touch each fill only their own part of a pixel. Plus lighter adds alphas up with colours.
+    pub fn system_drawing(&self, id: NodeId) -> bool {
+        self.page_of(id).and_then(|p| self.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Page { system_drawing: true, .. }))
     }
 
     pub fn first_page(&self) -> Option<NodeId> {
@@ -960,7 +968,10 @@ impl Document {
         let own = (walk.own)(n, pre * world);
         let visit = walk.left.get();
         walk.left.set(visit.saturating_sub(1));
-        if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
+        let clips = n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children();
+        // One that counts for nothing itself still cuts its children off at its box.
+        let within = (clips && own.is_none()).then(|| figcraft_geom::transform_rect_bbox(pre * world, n.local_rect()));
+        if (clips && own.is_some()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
             return own;
         }
         // Each copy of a repeated group's layers is measured where it is drawn.
@@ -973,6 +984,10 @@ impl Document {
                 kids = Some(kids.map_or(r, |k| k.union(r)));
             }
         });
+        let kids = match within {
+            Some(b) => kids.map(|k| k.intersect(b)).filter(|k| k.width() > 0.0 && k.height() > 0.0),
+            None => kids,
+        };
         match (kids, &n.kind) {
             (Some(kids), NodeKind::Group) => Some((walk.grow)(n, kids)),
             // An unclipped frame's effects apply to its children too, past its box included.
@@ -993,8 +1008,10 @@ impl Document {
             let mask = ids.first().copied().filter(|m| self.node(*m).is_some_and(|c| c.is_mask && c.visible));
             let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, walk, pre)).reduce(|a, b| a.union(b));
             let r = match mask {
-                // A shown mask draws all of itself, and what it masks only within it.
-                Some(m) if self.node(m).is_some_and(|c| c.show_mask) => self.render_bounds_at(m, depth, walk, pre),
+                // A shown mask draws all of itself (unless it paints nothing), and what it masks only within it.
+                Some(m) if self.node(m).is_some_and(|c| c.show_mask && !(c.paints_nothing() && c.kind.outlines_children())) => {
+                    self.render_bounds_at(m, depth, walk, pre)
+                }
                 Some(m) => {
                     r.zip(self.render_bounds_at(m, depth, walk, pre)).map(|(a, b)| a.intersect(b)).filter(|x| x.width() > 0.0 && x.height() > 0.0)
                 }

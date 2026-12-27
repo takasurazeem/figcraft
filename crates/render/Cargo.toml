@@ -34,3 +34,6 @@ rayon = "1"
 figcraft-format = { workspace = true, features = ["test-support"] }
 # Mask tests share scenes with the SVG and PDF exporters'.
 figcraft-doc = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = { version = "0.25", default-features = false, features = ["link"] }

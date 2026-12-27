@@ -191,8 +191,21 @@ impl Document {
         }
         let mut d = self.clone();
         for i in ids {
+            let system = self.system_drawing(i);
             if let Some(n) = d.node_mut(i) {
-                n.fill_lists_mut(&mut |ps| ps.iter_mut().filter(|p| !p.show_in_export).for_each(|p| p.visible = false));
+                // Shadows cast from its outline still are, whatever fills it, and the system's graphics
+                // still cut what the frame clips with it: a fill at 0% keeps it.
+                let keeps = n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.from_outline))
+                    || system && n.clip && !n.children.is_empty();
+                n.fill_lists_mut(&mut |ps| {
+                    for p in ps.iter_mut().filter(|p| !p.show_in_export) {
+                        if keeps {
+                            p.opacity = 0.0;
+                        } else {
+                            p.visible = false;
+                        }
+                    }
+                });
             }
         }
         std::borrow::Cow::Owned(d)

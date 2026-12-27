@@ -195,6 +195,283 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
     transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
 }
 
+/// How much each channel counts for a colour's grey, by the two standards in use.
+pub(crate) const REC_601: [f32; 3] = [0.299, 0.587, 0.114];
+pub(crate) const REC_709: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// Moves each colour away from its grey (by `luma`) by `s`: 1 leaves it, 0 is that grey. Alpha
+/// stays, and no channel leaves its range.
+pub(crate) fn saturate(p: &mut Pixmap, s: f32, luma: [f32; 3]) {
+    if (s - 1.0).abs() < 1e-3 {
+        return;
+    }
+    let w = p.width() as usize;
+    rows_mut(p.data_mut(), w, |_, rows| {
+        for px in rows.as_chunks_mut::<4>().0 {
+            let [r, g, b, a] = px.map(f32::from);
+            let grey = luma[0] * r + luma[1] * g + luma[2] * b;
+            // Premultiplied: a channel is at most its alpha.
+            let [r, g, b] = [r, g, b].map(|c| (grey + s * (c - grey)).round().clamp(0.0, a) as u8);
+            *px = [r, g, b, px[3]];
+        }
+    });
+}
+
+/// The deviation (pixels) from which such an app blurs a backdrop at half its size, and
+/// the widest one drawn before halving again: a deviation so many small pixels wide has no detail
+/// left that a smaller size would lose.
+const HALVED_FROM: f64 = 9.0;
+const HALVED_AGAIN_FROM: f64 = 40.0;
+
+/// Blur the backdrop `p` as an app that draws with the system's graphics exports it: a Gaussian of deviation `sigma` pixels,
+/// drawn on fewer pixels where it is wide. `origin`: a point of the layer, `pad` pixels less each
+/// way than on `p`, that the larger pixels line up with, so every part of a render draws the same.
+pub(crate) fn system_blur(p: &mut Pixmap, sigma: f64, origin: (f64, f64), pad: u32) {
+    if !(sigma.is_finite() && sigma > 0.1 && origin.0.is_finite() && origin.1.is_finite()) {
+        return;
+    }
+    let mut k = 1u32;
+    let sigma = sigma.min(MAX_SIGMA);
+    while sigma / f64::from(k) >= if k == 1 { HALVED_FROM } else { HALVED_AGAIN_FROM } {
+        k *= 2;
+    }
+    if k == 1 {
+        return gaussian(p, sigma);
+    }
+    let (w, h) = (p.width(), p.height());
+    // Pixels of `p` before the first whole larger one.
+    let lead = |v: f64| {
+        let first = (v + f64::from(pad)).floor().rem_euclid(f64::from(k)) as u32;
+        (k - first) % k
+    };
+    let (ox, oy) = (lead(origin.0), lead(origin.1));
+    let Some(mut low) = Pixmap::new((w + ox).div_ceil(k) + 1, (h + oy).div_ceil(k) + 1) else { return };
+    let (lw, step) = (low.width() as usize, k as usize);
+    let src = p.data().as_chunks::<4>().0;
+    // Of the block of `step` pixels that larger pixel `v` is: those of the `n` in it, and how many of
+    // it lie before the first and past the last, which stand for them.
+    let block = |v: usize, lead: u32, n: u32| {
+        let (from, n) = ((v * step) as i64 - i64::from(lead), i64::from(n));
+        let to = from + step as i64;
+        let (a, b) = (from.clamp(0, n), to.clamp(0, n));
+        (a as usize..b as usize, (to.min(0) - from.min(0)) as u64, (to.max(n) - from.max(n)) as u64)
+    };
+    let columns: Vec<_> = (0..lw).map(|x| block(x, ox, w)).collect();
+    let mut sums = vec![[0u64; 4]; lw];
+    let add = |sums: &mut [[u64; 4]], line: usize, times: u64| {
+        let line = src.get(line * w as usize..(line + 1) * w as usize).unwrap_or_default();
+        for (sum, (within, before, after)) in sums.iter_mut().zip(&columns) {
+            let ends = [(line.first(), *before), (line.last(), *after)];
+            let inside = line.get(within.clone()).unwrap_or_default().iter().map(|px| (Some(px), 1));
+            for (px, n) in inside.chain(ends).filter_map(|(px, n)| Some((px?, n * times))) {
+                sum.iter_mut().zip(px).for_each(|(s, v)| *s += u64::from(*v) * n);
+            }
+        }
+    };
+    let all = u64::from(k) * u64::from(k);
+    for (y, row) in low.data_mut().as_chunks_mut::<4>().0.chunks_mut(lw).enumerate() {
+        sums.fill([0; 4]);
+        let (within, before, after) = block(y, oy, h);
+        for (line, times) in within.map(|l| (l, 1)).chain([(0, before), (h as usize - 1, after)]).filter(|l| l.1 > 0) {
+            add(&mut sums, line, times);
+        }
+        for (out, sum) in row.iter_mut().zip(&sums) {
+            *out = sum.map(|s| ((s + all / 2) / all) as u8);
+        }
+    }
+    gaussian(&mut low, sigma / f64::from(k));
+    let small = low.data().as_chunks::<4>().0;
+    let lh = low.height() as usize;
+    // Between the middles of the small pixels, in a line.
+    let at = |v: usize, lead: u32| {
+        let c = ((v as f64 + f64::from(lead) + 0.5) / f64::from(k) - 0.5).max(0.0);
+        (c.floor() as usize, c.fract() as f32)
+    };
+    let n = w as usize;
+    rows_mut(p.data_mut(), n, |y0, rows| {
+        for (dy, row) in rows.chunks_mut(n * 4).enumerate() {
+            let (y, fy) = at(y0 + dy, oy);
+            let line = |y: usize| small.get(y.min(lh - 1) * lw..).unwrap_or_default();
+            let (top, bottom) = (line(y), line(y + 1));
+            for (x, out) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, fx) = at(x, ox);
+                let px = |l: &[[u8; 4]], x: usize| l.get(x.min(lw - 1)).copied().unwrap_or_default().map(f32::from);
+                let (a, b, c, d) = (px(top, x), px(top, x + 1), px(bottom, x), px(bottom, x + 1));
+                *out = std::array::from_fn(|i| {
+                    let (up, down) = (a[i] + (b[i] - a[i]) * fx, c[i] + (d[i] - c[i]) * fx);
+                    (up + (down - up) * fy).round() as u8
+                });
+            }
+        }
+    });
+}
+
+/// A true Gaussian of deviation `sigma` pixels over the whole pixmap, cut off at three of them.
+/// Nothing lies past its edges.
+fn gaussian(p: &mut Pixmap, sigma: f64) {
+    let reach = (sigma * 3.0).ceil() as usize;
+    let weights: Vec<f32> = (0..=2 * reach).map(|i| (-0.5 * ((i as f64 - reach as f64) / sigma).powi(2)).exp() as f32).collect();
+    let sum: f32 = weights.iter().sum();
+    let weights: Vec<f32> = weights.iter().map(|w| w / sum).collect();
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    let rows = |src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize| {
+        row_jobs(src, dst, w, |s, d| {
+            let mut wide = vec![[0.0_f32; 4]; w + 2 * reach];
+            for (s, d) in s.chunks(w).zip(d.chunks_mut(w)) {
+                wide.iter_mut().skip(reach).zip(s).for_each(|(to, from)| *to = from.map(f32::from));
+                for (under, out) in wide.windows(weights.len()).zip(d) {
+                    let mut at = [0.0_f32; 4];
+                    for (px, k) in under.iter().zip(&weights) {
+                        at.iter_mut().zip(px).for_each(|(a, v)| *a += v * k);
+                    }
+                    *out = at.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+        });
+    };
+    let mut a = vec![[0u8; 4]; w * h];
+    let mut b = vec![[0u8; 4]; w * h];
+    rows(p.data().as_chunks::<4>().0, &mut a, w);
+    transpose(&a, &mut b, w, h);
+    rows(&b, &mut a, h);
+    transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
+}
+
+/// Clear the pixels of `p` whose middles are outside `area`.
+pub(crate) fn keep_within(p: &mut Pixmap, area: figcraft_geom::Rect) {
+    let w = p.width() as usize;
+    let inside = |at: usize, lo: f64, hi: f64| (lo..hi).contains(&(at as f64 + 0.5));
+    for (y, row) in p.data_mut().as_chunks_mut::<4>().0.chunks_mut(w.max(1)).enumerate() {
+        if inside(y, area.y0, area.y1) {
+            row.iter_mut().enumerate().filter(|(x, _)| !inside(*x, area.x0, area.x1)).for_each(|(_, px)| *px = [0; 4]);
+        } else {
+            row.fill([0; 4]);
+        }
+    }
+}
+
+/// How soft a shadow is in what an app that draws with the system's graphics exports (softer than
+/// Core Graphics' own shadows are): its radius in pixels, and the width of the box they
+/// average it over three times each way, a pixel at either end counting in part. Measured on the
+/// edges of black shadows in such exports; between two radii, and past the last, the width goes on in a line.
+const SHADOW_BOXES: [(f64, f64); 17] = [
+    (0.0, 1.3),
+    (1.0, 1.4),
+    (2.0, 1.6),
+    (3.0, 2.05),
+    (4.0, 3.05),
+    (5.0, 3.55),
+    (6.0, 4.5),
+    (7.0, 5.45),
+    (8.0, 6.55),
+    (9.0, 7.8),
+    (9.5, 8.52),
+    (10.0, 9.87),
+    (16.0, 14.97),
+    (30.0, 26.62),
+    (60.0, 51.52),
+    (80.0, 69.7),
+    (100.0, 86.4),
+];
+
+/// The radius (pixels) from which a shadow the system blurs shows no further than one and a half
+/// times its radius ([`figcraft_doc::Shadow::reach`]); a smaller one can by [`SMALL_SHADOW_TAIL`].
+const SMALL_SHADOW: f64 = 10.0;
+
+/// How many pixels further than one and a half times its radius a small shadow can show.
+pub(crate) const SMALL_SHADOW_TAIL: f64 = 3.0;
+
+/// Whether a shadow of `radius` pixels the system's own graphics blur shows past one and a half
+/// times its radius.
+pub(crate) fn small_shadow(radius: f64) -> bool {
+    radius < SMALL_SHADOW
+}
+
+/// The width of the boxes the system blurs a shadow of `radius` pixels by ([`SHADOW_BOXES`]).
+pub(crate) fn shadow_box(radius: f64) -> f64 {
+    let on = |[(from, low), (to, high)]: [(f64, f64); 2]| low + (high - low) * (radius - from) / (to - from);
+    let steps = SHADOW_BOXES.array_windows::<2>();
+    steps.clone().find(|w| radius < w[1].0).or(steps.last()).map_or(1.0, |w| on(*w))
+}
+
+/// Blur a shadow of `radius` pixels: [`blur`] at half the radius, or as the `system`'s own graphics
+/// blur one (see [`SHADOW_BOXES`]).
+pub fn blur_shadow(p: &mut Pixmap, radius: f64, system: bool) {
+    if system && radius.is_finite() && radius > 0.0 {
+        part_box_blur(p, shadow_box(radius.min(2.0 * MAX_SIGMA)));
+    } else {
+        blur(p, radius / 2.0);
+    }
+}
+
+/// Three box passes along the rows, then three down the columns, by a box `width` pixels wide whose
+/// end pixels count in part: exact between the passes, unlike [`blur`]'s.
+pub(crate) fn part_box_blur(p: &mut Pixmap, width: f64) {
+    if !(width.is_finite() && width > 1.0) {
+        return;
+    }
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    // Whole pixels to either side of the middle one, and how much the next one counts.
+    let side = (width - 1.0) / 2.0;
+    let (whole, part) = (side.floor().min(w.max(h) as f64) as usize, side.fract() as f32);
+    let n = p.data().len() / 4;
+    let mut a = vec![[0u8; 4]; n];
+    let mut b = vec![[0u8; 4]; n];
+    part_box_rows(p.data().as_chunks::<4>().0, &mut a, w, whole, part);
+    transpose(&a, &mut b, w, h);
+    part_box_rows(&b, &mut a, h, whole, part);
+    transpose(&a, p.data_mut().as_chunks_mut::<4>().0, h, w);
+}
+
+/// Each `w`-pixel row of `src` through three passes of [`part_box_blur`]'s box into `dst`.
+fn part_box_rows(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, whole: usize, part: f32) {
+    if w == 0 {
+        return;
+    }
+    row_jobs(src, dst, w, |s, d| {
+        // Room for what the passes push past the ends and take back in.
+        let room = 3 * (whole + 1);
+        let mut from = vec![[0.0_f32; 4]; w + 2 * room];
+        let mut to = from.clone();
+        for (s, d) in s.chunks(w).zip(d.chunks_mut(w)) {
+            if s.iter().all(|p| *p == [0; 4]) {
+                d.fill([0; 4]);
+                continue;
+            }
+            from.fill([0.0; 4]);
+            from.iter_mut().skip(room).zip(s).for_each(|(o, p)| *o = p.map(f32::from));
+            for _ in 0..3 {
+                part_box(&from, &mut to, whole, part);
+                std::mem::swap(&mut from, &mut to);
+            }
+            for (o, p) in d.iter_mut().zip(from.iter().skip(room)) {
+                *o = p.map(|v| v.round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    });
+}
+
+/// `src` averaged over `whole` pixels to either side and `part` of the next ones into `dst`.
+fn part_box(src: &[[f32; 4]], dst: &mut [[f32; 4]], whole: usize, part: f32) {
+    let width = 2.0 * (whole as f32 + part) + 1.0;
+    let at = |i: Option<usize>| i.and_then(|i| src.get(i)).copied().unwrap_or([0.0; 4]);
+    // The sum of the whole pixels: of whole bytes at first, and exact enough at 32 bits after.
+    let mut sum = [0.0_f64; 4];
+    let add = |sum: &mut [f64; 4], p: [f32; 4], by: f64| sum.iter_mut().zip(p).for_each(|(s, v)| *s += f64::from(v) * by);
+    for i in 0..=whole {
+        add(&mut sum, at(Some(i)), 1.0);
+    }
+    for (x, d) in dst.iter_mut().enumerate() {
+        let (before, after) = (at(x.checked_sub(whole + 1)), at(Some(x + whole + 1)));
+        for (i, o) in d.iter_mut().enumerate() {
+            let ends = (before.get(i).copied().unwrap_or(0.0) + after.get(i).copied().unwrap_or(0.0)) * part;
+            *o = (sum.get(i).copied().unwrap_or(0.0) as f32 + ends) / width;
+        }
+        add(&mut sum, after, 1.0);
+        add(&mut sum, at(x.checked_sub(whole)), -1.0);
+    }
+}
+
 /// For each `x`, the largest (`grow`) or smallest value of `src` over `x - r ..= x + r` (clipped
 /// to its ends) into `out`, in constant time per value whatever `r` (van Herk / Gil-Werman: the
 /// window spans at most two blocks of `2r + 1`, from the running extremes within each block).
@@ -279,24 +556,25 @@ pub fn morph(p: &mut Pixmap, r: i32) {
     }
 }
 
-/// Replace every pixel with `color` (non-premultiplied RGBA 0..1) at the pixel's alpha × color alpha.
-pub fn tint(p: &mut Pixmap, color: [f32; 4]) {
-    let [r, g, b, a] = color;
+/// Replace every pixel with `color` (non-premultiplied RGBA 0..1) at the pixel's alpha × color alpha
+/// (`system`: rounded as the system's graphics do, see [`tints`]).
+pub fn tint(p: &mut Pixmap, color: [f32; 4], system: bool) {
+    let tints = tints(color, system);
     for px in p.data_mut().as_chunks_mut::<4>().0 {
-        let alpha = f32::from(px.get(3).copied().unwrap_or(0)) / 255.0 * a;
-        let q = |c: f32| (c * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-        px.copy_from_slice(&[q(r), q(g), q(b), (alpha * 255.0).round().clamp(0.0, 255.0) as u8]);
+        *px = tints.get(usize::from(px[3])).copied().unwrap_or_default();
     }
 }
 
-/// What [`tint`] makes of each alpha: the premultiplied pixel of `color` at that coverage.
-pub fn tints(color: [f32; 4]) -> [[u8; 4]; 256] {
+/// What [`tint`] makes of each alpha: the premultiplied pixel of `color` at that coverage. The
+/// `system`'s graphics round a half down, so the faint end of a shadow stops a little sooner.
+pub fn tints(color: [f32; 4], system: bool) -> [[u8; 4]; 256] {
     let [r, g, b, a] = color;
+    let round = |v: f32| if system { (v - 0.5 - 1e-3).ceil() } else { v.round() };
     let mut out = [[0u8; 4]; 256];
     for (i, px) in out.iter_mut().enumerate() {
         let alpha = i as f32 / 255.0 * a;
-        let q = |c: f32| (c * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-        *px = [q(r), q(g), q(b), (alpha * 255.0).round().clamp(0.0, 255.0) as u8];
+        let q = |c: f32| round(c * alpha * 255.0).clamp(0.0, 255.0) as u8;
+        *px = [q(r), q(g), q(b), q(1.0)];
     }
     out
 }
@@ -435,7 +713,7 @@ pub(crate) fn overlap_rows(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, mut f
 /// `max(0, backdrop + source - 1)`, through the W3C general compositing formula), which
 /// tiny-skia lacks.
 pub fn plus_darker(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32) {
-    plus(dst, at, src, opacity, false);
+    plus(dst, at, src, opacity, Plus::Darker);
 }
 
 /// Composite `src` at `opacity` onto `dst` (top-left at `at`) with plus-lighter as the reference
@@ -445,12 +723,36 @@ pub fn plus_darker(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32)
 /// formula comes out darker where the sum saturates (a 60% `#444` over 80% grey: 0.92 instead of
 /// 0.96). Both checked on renders of synthetic files.
 pub fn plus_lighter(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32) {
-    plus(dst, at, src, opacity, true);
+    plus(dst, at, src, opacity, Plus::Lighter);
 }
 
-/// Linear dodge (`lighter`, see [`plus_lighter`]) or burn (the general formula, premultiplied:
-/// `cs (1 - ab) + cb (1 - as) + as ab B(Cb, Cs)`).
-fn plus(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, lighter: bool) {
+/// [`plus_lighter`] as Core Graphics documents its own (`R = MIN(1, S + D)`, colours and alpha
+/// alike): the alphas add up too, so over a translucent backdrop the sum is brighter and more
+/// opaque.
+pub fn plus_lighter_adding_alpha(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32) {
+    plus(dst, at, src, opacity, Plus::LighterAddingAlpha);
+}
+
+/// [`plus_darker`] as Core Graphics draws its own (`R = MAX(0, 1 - ((1 - D) + (1 - S)))`): what
+/// source and backdrop each take away from white adds up, and so do the alphas, premultiplied. A
+/// translucent source, the soft edge of a letter say, darkens by all it takes away, not by the
+/// share its alpha has of the finished blend. Checked on renders of a snippet of our own.
+pub fn plus_darker_adding_alpha(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32) {
+    plus(dst, at, src, opacity, Plus::DarkerAddingAlpha);
+}
+
+/// The blends [`plus`] draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plus {
+    Darker,
+    DarkerAddingAlpha,
+    Lighter,
+    LighterAddingAlpha,
+}
+
+/// Linear dodge (see [`plus_lighter`] and [`plus_lighter_adding_alpha`]) or burn (see
+/// [`plus_darker_adding_alpha`], else the general formula, premultiplied: `cs (1 - ab) + cb (1 - as) + as ab B(Cb, Cs)`).
+fn plus(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, kind: Plus) {
     let o = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
     overlap_rows(dst, at, src, |dp, sp, _, _| {
         for (d, s) in dp.chunks_exact_mut(4).zip(sp.chunks_exact(4)) {
@@ -460,10 +762,17 @@ fn plus(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, lighter: b
                 continue;
             }
             let da = f(d[3]);
-            let alpha = (sa + da - sa * da).clamp(0.0, 1.0);
+            let alpha = match kind {
+                Plus::LighterAddingAlpha | Plus::DarkerAddingAlpha => (sa + da).min(1.0),
+                Plus::Lighter | Plus::Darker => (sa + da - sa * da).clamp(0.0, 1.0),
+            };
             for c in 0..3 {
                 let (sc, dc) = (f(s[c]) * o, f(d[c]));
-                let v = if lighter { (sc + dc).min(alpha) } else { sc * (1.0 - da) + dc * (1.0 - sa) + (sa * dc + da * sc - sa * da).max(0.0) };
+                let v = match kind {
+                    Plus::Darker => sc * (1.0 - da) + dc * (1.0 - sa) + (sa * dc + da * sc - sa * da).max(0.0),
+                    Plus::DarkerAddingAlpha => alpha - (da - dc) - (sa - sc),
+                    Plus::Lighter | Plus::LighterAddingAlpha => (sc + dc).min(alpha),
+                };
                 d[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
             d[3] = (alpha * 255.0).round() as u8;

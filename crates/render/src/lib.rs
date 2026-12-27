@@ -5,12 +5,15 @@
 //! runs identically on desktop, in tests and in the browser.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod area;
 pub mod backdrop;
 pub mod blur;
 pub mod boolean;
 pub mod dots;
 pub mod draw;
+mod edge;
 mod export_depth;
+mod fine_edges;
 pub mod fx;
 pub mod glass;
 pub mod grain;
@@ -18,13 +21,19 @@ pub mod image_profile;
 mod image_stats;
 pub mod images;
 mod layer_budget;
+mod levels;
 pub mod lod;
 pub mod paint;
 pub mod pattern;
 mod resample;
 pub mod retained;
 pub mod shader;
+mod shading;
 pub mod shadow;
+mod steps;
+mod system_curves;
+mod system_picture;
+mod tones;
 
 pub use dots::Dots;
 pub use draw::{at_layer_depth, layer_depth, node_outline, paint_bounds, stroke_fill, subtree_outline, ts_path};
@@ -344,6 +353,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
     let lod = opts.lod && !opts.outline_mode && view.scale <= lod::MAX_SCALE;
     let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
+        cut: None,
         doc,
         scale: view.scale,
         outline_mode: opts.outline_mode,
@@ -352,15 +362,21 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         skip: &opts.skip,
         lod,
         preview: opts.lod,
+        canvas: opts.lod,
         magnified_image_pixels: opts.magnified_image_pixels,
         under: None,
         time: 0.0,
         live: opts.live,
         casting: false,
         masking: false,
+        designed_letters: false,
         dark_sections: opts.dark_sections,
+        system_drawing: false,
+        system_edges: false,
+        whole: false,
         bounds: &bounds,
-    };
+    }
+    .on_page_of(page);
     let xf = view.transform();
     let Some(p) = doc.node(page) else { return Some(pix) };
     match opts.solo.filter(|id| *id != page && doc.page_of(*id) == Some(page)) {
@@ -376,14 +392,24 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
 
 /// Render several nodes (in z-order) into an existing pixmap through `view`.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
-    nodes_into(doc, ids, view, pix, Live::default(), None, false);
+    nodes_into(doc, ids, view, pix, Live::default(), None, (false, false));
 }
 
 /// [`render_nodes_into`] `live.time` seconds into animated GIFs, with code shaders reading `live`.
-/// `masking`: they are part of a mask being drawn ([`draw::Ctx::masking`]).
-fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, live: Live, under: Option<&backdrop::Under>, masking: bool) {
+/// `masking`: they are part of a mask being drawn ([`draw::Ctx::masking`]); `designed`: see
+/// [`draw::Ctx::designed_letters`].
+fn nodes_into(
+    doc: &Document,
+    ids: &[NodeId],
+    view: &View,
+    pix: &mut Pixmap,
+    live: Live,
+    under: Option<&backdrop::Under>,
+    (masking, designed): (bool, bool),
+) {
     let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
+        cut: None,
         doc,
         scale: view.scale,
         outline_mode: false,
@@ -392,19 +418,24 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, liv
         skip: &[],
         lod: false,
         preview: false,
+        canvas: false,
         magnified_image_pixels: false,
         under,
         time: live.time,
         live,
         casting: false,
         masking,
+        designed_letters: designed,
         dark_sections: false,
+        system_drawing: false,
+        system_edges: false,
+        whole: true,
         bounds: &bounds,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
     let depth = draw::layer_depth();
     for id in ids {
-        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
+        draw::draw_node(&ctx.on_page_of(*id), pix, *id, view.transform() * parent_transform(doc, *id), depth);
     }
 }
 
@@ -419,7 +450,8 @@ pub enum Alone {
     /// With its effects, opacity and blend, but its backdrop effects (background blur and glass
     /// read what lies under it: see [`backdrop::effects_beneath`]).
     WithEffects,
-    /// Its content only: no effects, opacity or blend.
+    /// Its content only: no effects, opacity or blend, and letters as designed, as the export that
+    /// draws what they cast has them.
     Plain,
 }
 
@@ -441,7 +473,7 @@ pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone, in_mask
         }
     }
     let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
-    nodes_into(&tmp, &[id], view, &mut pix, Live::default(), None, in_mask);
+    nodes_into(&tmp, &[id], view, &mut pix, Live::default(), None, (in_mask, how == Alone::Plain));
     Some(pix)
 }
 
@@ -462,13 +494,47 @@ pub fn raster_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
 /// export the frame's size; the renderer's own bounds ([`Document::world_render_bounds`]) only
 /// bound how far a stroke can reach. Drop shadows count as far as their blur radius (see
 /// [`figcraft_doc::Node::own_export_bounds`]), and a layer inside that draws nothing (no visible
-/// paint, effect or children) doesn't count.
+/// paint, effect or children) doesn't count. On a page drawn as the system draws
+/// ([`Document::system_drawing`]) the area starts and ends on whole page pixels, and an unpainted
+/// frame inside counts for its children only (as a vector mask, for the outline they mask with).
 pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
+    let system = doc.system_drawing(id);
+    let holder = |n: &figcraft_doc::Node| system && n.id != id && n.kind.is_frame_like() && n.paints_nothing();
     let own = |n: &figcraft_doc::Node, world: Affine| {
-        (!n.draws_nothing()).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
+        if holder(n) && !n.clip && n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector {
+            use figcraft_geom::kurbo::Shape;
+            let (mut outline, _) = subtree_outline(doc, n, 0)?;
+            outline.apply_affine(world);
+            return (!outline.elements().is_empty()).then(|| outline.bounding_box());
+        }
+        // What masks by its outline reaches as far as it whatever it paints.
+        let masks = n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector;
+        let whole = masks || system && n.id == id && n.kind.is_frame_like();
+        (whole || !n.draws_nothing() && !holder(n)).then(|| {
+            let letters = || system.then(|| draw::system_text_bounds(n, world, n.id == id)).flatten().map(|b| n.grow_by_export_effects(b));
+            drawn_bounds(doc, n, world).or_else(letters).unwrap_or_else(|| n.own_export_bounds(world))
+        })
+    };
+    // A frame's shadows cast from its outline don't follow its children.
+    let grow = |n: &figcraft_doc::Node, kids: Rect| match shadow::solid_outline(doc, n) {
+        Some(_) => n.without_outline_shadows().grow_by_export_effects(kids),
+        None => n.grow_by_export_effects(kids),
     };
     // A layer that draws nothing at all exports at its box.
-    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids)).or_else(|| doc.world_render_bounds(id))
+    doc.world_render_bounds_with(id, &own, &grow).or_else(|| doc.world_render_bounds(id)).map(|b| if system { whole_pixels(b) } else { b })
+}
+
+/// `b` grown to whole page pixels. A side that only the noise of arithmetic keeps off one is on it:
+/// files hold places worked out in single precision, a hundred-thousandth off far from the origin.
+fn whole_pixels(b: Rect) -> Rect {
+    const HAIR: f64 = 0.01;
+    let side = |from: f64, to: f64| match ((from + HAIR).floor(), (to - HAIR).ceil()) {
+        (a, b) if a < b => (a, b),
+        // Next to nothing, on such a side: the pixels it is in.
+        _ => (from.floor(), to.ceil()),
+    };
+    let ((x0, x1), (y0, y1)) = (side(b.x0, b.x1), side(b.y0, b.y1));
+    Rect::new(x0, y0, x1, y1)
 }
 
 /// The page area `n` paints itself under `world` (its children aside), measured on the outlines
@@ -591,7 +657,7 @@ fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>
         _ => None,
     };
     let under = beneath.as_ref().map(|(back, m)| backdrop::Under::new(back, (*m, *m), None));
-    nodes_into(doc, ids, &view, &mut pix, live, under.as_ref(), false);
+    nodes_into(doc, ids, &view, &mut pix, live, under.as_ref(), (false, false));
     Some(pix)
 }
 
@@ -794,6 +860,8 @@ mod dots_tests;
 #[cfg(test)]
 mod downscaled_image_tests;
 #[cfg(test)]
+mod edge_tests;
+#[cfg(test)]
 mod effect_order_tests;
 #[cfg(test)]
 mod effects_behaviour_tests;
@@ -866,6 +934,8 @@ mod shadow_silhouette_tests;
 #[cfg(test)]
 mod shown_mask_tests;
 #[cfg(test)]
+mod solid_shadow_tests;
+#[cfg(test)]
 mod solo_tests;
 #[cfg(test)]
 mod spread_tests;
@@ -873,6 +943,16 @@ mod spread_tests;
 mod stroke_fringe_tests;
 #[cfg(test)]
 mod stroke_reach_tests;
+#[cfg(test)]
+mod system_blur_tests;
+#[cfg(test)]
+mod system_clip_tests;
+#[cfg(test)]
+mod system_edge_tests;
+#[cfg(test)]
+mod system_shadow_tests;
+#[cfg(test)]
+mod system_text_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

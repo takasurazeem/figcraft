@@ -97,6 +97,48 @@ fn one_plus_lighter_fill_on_a_shape_is_a_plain_fill() {
     }
 }
 
+/// The system's plus lighter adds the alphas up too: `#666` at 50% over `#666` at 50% covers all
+/// of what is under them, the other way three quarters.
+#[test]
+fn plus_lighter_adds_alphas_on_a_page_drawn_as_the_system_draws() {
+    for (system, want) in [(false, [166, 166, 166]), (true, [102, 102, 102])] {
+        let (mut d, p) = page();
+        if let NodeKind::Page { system_drawing, background, .. } = &mut d.get_mut(p).unwrap().kind {
+            (*system_drawing, *background) = (system, Color::WHITE);
+        }
+        let mut under = Paint::solid(hex("666666"));
+        under.opacity = 0.5;
+        let id = d.create(p, NodeKind::Rectangle, "L", 40.0, 40.0, 120.0, 120.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        (n.fills, n.blend) = (vec![under, blended("666666", 0.5, BlendMode::PlusLighter)], BlendMode::Normal);
+        let got = px(&render(&d), 100, 100);
+        assert!(near(got, want, 2), "{system}: {got:?} want {want:?}");
+    }
+}
+
+/// The system's plus darker adds up what each colour takes away from white, and the alphas:
+/// black at 25% over `#B3B3B3` takes a quarter of white away, elsewhere a quarter of the grey left;
+/// black at 75% over `#B3B3B3` at 50% covers all of what is under them, elsewhere seven eighths.
+#[test]
+fn plus_darker_adds_alphas_on_a_page_drawn_as_the_system_draws() {
+    let cases = [(("B3B3B3", 1.0), ("000000", 0.25), 134, 115), (("B3B3B3", 0.5), ("000000", 0.75), 54, 26)];
+    for ((under, a), (over, b), plain, by_system) in cases {
+        for (system, want) in [(false, plain), (true, by_system)] {
+            let (mut d, p) = page();
+            if let NodeKind::Page { system_drawing, background, .. } = &mut d.get_mut(p).unwrap().kind {
+                (*system_drawing, *background) = (system, Color::WHITE);
+            }
+            let mut under = Paint::solid(hex(under));
+            under.opacity = a;
+            let id = d.create(p, NodeKind::Rectangle, "L", 40.0, 40.0, 120.0, 120.0).unwrap();
+            let n = d.get_mut(id).unwrap();
+            (n.fills, n.blend) = (vec![under, blended(over, b, BlendMode::PlusDarker)], BlendMode::Normal);
+            let got = px(&render(&d), 100, 100);
+            assert!(near(got, [want; 3], 2), "{system}: {got:?} want {want}");
+        }
+    }
+}
+
 #[test]
 fn a_pass_through_frames_fills_blend_with_the_backdrop_under_its_shadows() {
     for effects in [vec![], vec![faint()]] {
@@ -104,6 +146,18 @@ fn a_pass_through_frames_fills_blend_with_the_backdrop_under_its_shadows() {
         assert!(near(px(&pix, 100, 100), [245, 245, 247], 3), "{:?} with {} effects", px(&pix, 100, 100), effects.len());
         assert!(near(px(&pix, 30, 100), [153, 191, 249], 3), "{:?} over blue", px(&pix, 30, 100));
     }
+}
+
+/// A faint drop shadow doesn't change how a pass-through glass frame's fills look: they blend with
+/// the backdrop seen through the glass, as without the shadow.
+#[test]
+fn a_glass_frames_fills_blend_with_its_backdrop_under_a_shadow_too() {
+    let glass = || Effect { kind: EffectKind::Glass(figcraft_doc::Glass { light_intensity: 0.0, ..Default::default() }), visible: true };
+    let at = |effects| px(&scene(NodeKind::Frame, BlendMode::PassThrough, stack(), effects), 100, 100);
+    let (plain, shadowed) = (at(vec![glass()]), at(vec![glass(), faint()]));
+    assert!(near(shadowed, [plain[0], plain[1], plain[2]], 3), "{shadowed:?} with a faint shadow, {plain:?} without");
+    let grouped = px(&scene(NodeKind::Frame, BlendMode::Normal, stack(), vec![glass(), faint()]), 100, 100);
+    assert!(grouped[0] + 30 < shadowed[0], "a layer in a mode of its own still blends its fills among themselves: {grouped:?}, {shadowed:?}");
 }
 
 #[test]
@@ -215,4 +269,27 @@ fn a_text_runs_blend_fill_in_a_shadowed_pass_through_frame_blends_with_the_backd
 #[test]
 fn a_text_layers_blend_fill_in_a_shadowed_pass_through_frame_blends_with_the_backdrop() {
     assert_text_blends_with_the_backdrop(true);
+}
+
+/// A near-white fill in Luminosity, Color, Saturation or Hue over white, or over a colour, is the
+/// colour the formulas give at any strength, not black where rounding has it a hair past white.
+#[test]
+fn near_white_tones_over_white_are_never_black() {
+    for blend in [BlendMode::Luminosity, BlendMode::Color, BlendMode::Saturation, BlendMode::Hue] {
+        for (grey, strength) in (240..=255_u8).flat_map(|g| (1..=20_u8).map(move |s| (g, f32::from(s) / 20.0))) {
+            let mut d = Document::new("tones");
+            let p = d.first_page().unwrap();
+            let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 4.0, 4.0).unwrap();
+            let v = f32::from(grey) / 255.0;
+            d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+            let r = d.create(f, NodeKind::Rectangle, "Over", 0.0, 0.0, 4.0, 4.0).unwrap();
+            let n = d.get_mut(r).unwrap();
+            n.fills = vec![Paint { blend, opacity: strength, ..Paint::solid(Color::new(v, v, v, 1.0)) }];
+            n.blend = BlendMode::PassThrough;
+            let got = render_node(&d, f, 1.0).unwrap().pixel(1, 1).unwrap();
+            // Over white only the luminosity shows: the grey's, as far as it is laid on.
+            let want = if blend == BlendMode::Luminosity { 255.0 + (f32::from(grey) - 255.0) * strength } else { 255.0 };
+            assert!((f32::from(got.red()) - want).abs() <= 2.0, "{blend:?} of {grey} at {strength}: {got:?}, not {want}");
+        }
+    }
 }

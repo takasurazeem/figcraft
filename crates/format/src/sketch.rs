@@ -13,17 +13,24 @@
 
 #[cfg(test)]
 mod fixture;
+mod font_features;
+mod fonts;
 #[cfg(test)]
 mod frames_tests;
 mod path;
 #[cfg(test)]
 mod path_tests;
+mod pdf_image;
+#[cfg(test)]
+mod pdf_image_tests;
 mod proto;
 #[cfg(test)]
 mod proto_tests;
+mod scale;
 mod shared;
 #[cfg(test)]
 mod shared_tests;
+mod smart;
 mod stack;
 mod style;
 #[cfg(test)]
@@ -49,6 +56,8 @@ use serde_json::Value;
 pub(crate) use craft_sketch::Archive;
 
 use crate::FormatError;
+
+pub use fonts::embedded_fonts;
 
 pub use craft_sketch::{MIN_SKETCH, NEWEST_TESTED_VERSION, TOO_OLD, is_sketch};
 const MAX_JSON_MEMBER: u64 = craft_sketch::MAX_JSON_MEMBER;
@@ -94,13 +103,18 @@ fn import_parts(
     }
     let mut warnings = archive.warnings.clone();
     warnings.extend(map.warnings);
-    if let Some(note) = embedded_fonts(&archive.document) {
+    if let Some(note) = embedded_note(&archive.document) {
         warnings.push(note);
     }
-    let images = |r: &str| archive.image(r);
+    let images = |r: &str| pdf_image::read(r, |name| archive.image(name));
     let (mut doc, more) = crate::rest::import_with_networks_plain(&map.json, &images, map.networks, max_nodes)?;
     if archive.document.get("colorSpace").and_then(Value::as_i64) == Some(2) {
         doc.color_profile = figcraft_doc::color::ColorProfile::DisplayP3;
+    }
+    for p in doc.pages.clone() {
+        if let Some(figcraft_doc::NodeKind::Page { system_drawing, .. }) = doc.node_mut(p).map(|n| &mut n.kind) {
+            *system_drawing = true;
+        }
     }
     warnings.extend(more);
     Ok((doc, warnings))
@@ -110,7 +124,7 @@ fn import_parts(
 /// with `fontData`): FigCraft doesn't use fonts from inside documents, so their text shows in
 /// installed fonts. To do once `.figcraft` documents can carry fonts (loading them only for the
 /// session would lose them on the first save and reopen).
-fn embedded_fonts(document: &Value) -> Option<String> {
+fn embedded_note(document: &Value) -> Option<String> {
     let refs = document.get("fontReferences").and_then(Value::as_array)?;
     // A reference without font data only names a font the document uses.
     let families: BTreeSet<String> = refs

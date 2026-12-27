@@ -1,5 +1,5 @@
 //! Images' own colour spaces: embedded ICC profiles (PNG `iCCP`, JPEG APP2, WebP `ICCP`, TIFF) and
-//! PNG `sRGB` / `gAMA` + `cHRM` chunks. Decoding converts an image from its space into the
+//! PNG `cICP`, `sRGB` and `gAMA` + `cHRM` chunks. Decoding converts an image from its space into the
 //! document's (sRGB or Display P3) with moxcms, which runs matrix/TRC and LUT RGB and grey
 //! profiles. Images without a profile, or with one that can't be used (CMYK, Lab, damaged), are
 //! taken as sRGB.
@@ -7,7 +7,10 @@
 use std::io::Cursor;
 
 use figcraft_color::ColorProfile;
-use moxcms::{Chromaticity, ColorPrimaries, DataColorSpace, Layout, ParsingOptions, ProfileText, ToneReprCurve, TransformOptions, XyY};
+use moxcms::{
+    Chromaticity, CicpColorPrimaries, CicpProfile, ColorPrimaries, DataColorSpace, Layout, MatrixCoefficients, ParsingOptions, ProfileText,
+    ToneReprCurve, TransferCharacteristics, TransformOptions, XyY,
+};
 
 /// The most bytes an embedded profile may have; bigger ones are ignored.
 pub const MAX_ICC_BYTES: usize = 4 << 20;
@@ -45,8 +48,7 @@ impl Source {
     }
 
     /// The colour space of `bytes` given the ICC profile returned by `craft-image-codecs`.
-    /// shortcut: GIF and BMP profiles and a PNG `cICP` without `iCCP` are ignored (taken as sRGB);
-    /// read them if such files turn up.
+    /// shortcut: GIF and BMP profiles are ignored (taken as sRGB); read them if such files turn up.
     pub(crate) fn from_decoded(bytes: &[u8], icc: Option<&[u8]>) -> Source {
         let Some(format) = craft_image_codecs::detect(bytes) else {
             return Source::default();
@@ -56,6 +58,12 @@ impl Source {
             craft_image_codecs::Format::Png | craft_image_codecs::Format::Jpeg | craft_image_codecs::Format::WebP | craft_image_codecs::Format::Tiff
         ) {
             return Source::default();
+        }
+        // A PNG's code points come before its profile, which is there for readers that don't know them.
+        if format == craft_image_codecs::Format::Png
+            && let Some(source) = png_code_points(bytes)
+        {
+            return source;
         }
         match icc {
             Some(icc) => from_icc(icc),
@@ -82,6 +90,24 @@ impl Source {
         let mut out = vec![0u8; len];
         src.create_transform_8bit(layout, &working(target), Layout::Rgba, TransformOptions::default()).ok()?.transform(pixels, &mut out).ok()?;
         Some(out)
+    }
+
+    /// Whether [`Self::convert_u16`] converts from this colour space.
+    pub(crate) fn is_rgb(&self) -> bool {
+        self.profile.as_ref().is_some_and(|p| p.color_space == DataColorSpace::Rgb)
+    }
+
+    /// 16-bit `Rgba` samples (native bytes) converted into `target` and then to 8 bits: rounded
+    /// first, a deep picture's colours come out up to a few levels off.
+    pub(crate) fn convert_u16(&self, bytes: &[u8], target: ColorProfile) -> Option<Vec<u8>> {
+        let src = self.profile.as_ref().filter(|_| self.is_rgb())?;
+        let pixels: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_ne_bytes(*b)).collect();
+        let mut out = vec![0u16; pixels.len()];
+        src.create_transform_16bit(Layout::Rgba, &working(target), Layout::Rgba, TransformOptions::default())
+            .ok()?
+            .transform(&pixels, &mut out)
+            .ok()?;
+        Some(out.iter().map(|v| ((u32::from(*v) * 255 + 32767) / 65535) as u8).collect())
     }
 }
 
@@ -134,6 +160,37 @@ fn name(p: &moxcms::ColorProfile) -> String {
 
 /// sRGB's white point and primaries (CIE 1931 xy), as a PNG `cHRM` chunk lists them.
 const SRGB_CHRM: [(f32, f32); 4] = [(0.3127, 0.3290), (0.64, 0.33), (0.30, 0.60), (0.15, 0.06)];
+
+/// The colour space a PNG's `cICP` chunk names by its code points (ITU-T H.273). `None` without one,
+/// or with one that isn't a full-range RGB space moxcms has a curve for.
+/// shortcut: PQ and HLG (HDR) are left to the image's profile; they need tone mapping.
+fn png_code_points(bytes: &[u8]) -> Option<Source> {
+    let reader = png::Decoder::new(Cursor::new(bytes)).read_info().ok()?;
+    let c = reader.info().coding_independent_code_points?;
+    let color_primaries = CicpColorPrimaries::try_from(c.color_primaries).ok()?;
+    let transfer_characteristics = TransferCharacteristics::try_from(c.transfer_function).ok()?;
+    if !c.is_video_full_range_image {
+        return None;
+    }
+    match (color_primaries, transfer_characteristics) {
+        (CicpColorPrimaries::Bt709, TransferCharacteristics::Srgb) => return Some(Source::srgb()),
+        (CicpColorPrimaries::Smpte432, TransferCharacteristics::Srgb) => {
+            return Some(managed("Display P3".into(), moxcms::ColorProfile::new_display_p3()));
+        }
+        (CicpColorPrimaries::Reserved | CicpColorPrimaries::Unspecified, _)
+        | (
+            _,
+            TransferCharacteristics::Reserved
+            | TransferCharacteristics::Unspecified
+            | TransferCharacteristics::Smpte2084
+            | TransferCharacteristics::Hlg,
+        ) => return None,
+        _ => {}
+    }
+    let points = CicpProfile { color_primaries, transfer_characteristics, matrix_coefficients: MatrixCoefficients::Identity, full_range: true };
+    let source = managed(format!("cICP {}/{}", c.color_primaries, c.transfer_function), moxcms::ColorProfile::new_from_cicp(points));
+    source.profile.is_some().then_some(source)
+}
 
 /// A PNG's `sRGB` chunk, or its `gAMA` chunk with `cHRM` primaries (sRGB's when missing or invalid).
 fn png_chunks(bytes: &[u8]) -> Source {

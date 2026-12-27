@@ -27,6 +27,18 @@ pub(crate) enum Shape {
     Polygon { count: u32 },
 }
 
+/// Whether rectangle `l` is as large as its box. Its points can stop short of it with nothing in
+/// the file calling it edited; one without the four points it should have is taken to fill it.
+pub(crate) fn fills_box(l: &Value) -> bool {
+    let Some(points) = l.get("points").and_then(Value::as_array).filter(|p| p.len() == 4) else { return true };
+    let points: Option<Vec<_>> = points.iter().map(|p| p.get("point").and_then(Value::as_str).and_then(parse_point)).collect();
+    // Within a hundredth of a unit, but never by more than a thousandth of the side.
+    let (w, h) = super::tree::size(l);
+    let near = |a: f64, b: f64, side: f64| (a - b).abs() < 1e-3 && (a - b).abs() * side < 0.01;
+    let at = |p: &(f64, f64), c: &(f64, f64)| near(p.0, c.0, w) && near(p.1, c.1, h);
+    points.is_none_or(|ps| [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].iter().all(|c| ps.iter().any(|p| at(p, c))))
+}
+
 /// `"{x, y}"` → `(x, y)`, both finite.
 pub(crate) fn parse_point(s: &str) -> Option<(f64, f64)> {
     let inner = s.trim().strip_prefix('{')?.strip_suffix('}')?;
@@ -189,9 +201,28 @@ fn unstroked(node: &mut Value, depth: usize) {
     }
 }
 
+/// Layer `l` of a shape group. A text in one gives its letters' outlines, as they are.
+fn operand(cx: &mut Cx, l: &Value, world: Affine, depth: usize) -> Option<Value> {
+    let mut node = layer(cx, l, world, depth, false)?;
+    if let Some(m) = node.as_object_mut() {
+        outlined(m, "LETTERS");
+    }
+    Some(node)
+}
+
+/// Mark the text `node` as its letters' outlines, not letters the system draws: `how` is
+/// "LETTERS", or "SHAPE" for a combined shape's only path.
+pub(super) fn outlined(node: &mut JsonMap<String, Value>, how: &str) {
+    if node.get("type").and_then(Value::as_str) == Some("TEXT")
+        && let Some(m) = node.get_mut("style").and_then(Value::as_object_mut)
+    {
+        m.insert("textOutlined".into(), json!(how));
+    }
+}
+
 /// A shape group of one shape: that shape in the group's place, with its name and style.
 fn single(cx: &mut Cx, l: &Value, only: &Value, parent: Affine, world: Affine, depth: usize, root: bool) -> Option<Value> {
-    let mut node = layer(cx, only, world, depth + 1, false)?;
+    let mut node = operand(cx, only, world, depth + 1)?;
     let (cw, ch) = size(only);
     let child_world = world * local(only, cw, ch);
     let group = base(l, "GROUP", parent, child_world, cw, ch, root);
@@ -211,6 +242,7 @@ fn single(cx: &mut Cx, l: &Value, only: &Value, parent: Affine, world: Affine, d
             super::tree::extras(cx, l, ch, m);
         }
         super::tree::mask(l, m);
+        outlined(m, "SHAPE");
     }
     Some(node)
 }
@@ -242,7 +274,7 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
     let mut op = "UNION";
     for (i, run) in runs.iter().enumerate() {
         let operands: Vec<Value> = match run.as_slice() {
-            [one] => layer(cx, one, world, depth + 2, false).into_iter().collect(),
+            [one] => operand(cx, one, world, depth + 2).into_iter().collect(),
             more => match compound(cx, more, winding) {
                 Some(net) => {
                     let mut node = base(more.first().copied().unwrap_or(l), "VECTOR", world, world, w, h, false);
@@ -252,7 +284,7 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
                     vec![Value::Object(node)]
                 }
                 // Not all paths: each one an operand of its own.
-                None => more.iter().filter_map(|c| layer(cx, c, world, depth + 2, false)).collect(),
+                None => more.iter().filter_map(|c| operand(cx, c, world, depth + 2)).collect(),
             },
         };
         if operands.is_empty() {

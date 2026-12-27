@@ -3370,6 +3370,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-jpeg",
  "craft-media",
+ "craft-pdf",
  "craft-penpot",
  "craft-raw",
  "craft-sketch",
@@ -3467,6 +3468,7 @@ dependencies = [
 name = "figcraft-render"
 version = "0.21.0"
 dependencies = [
+ "core-graphics 0.25.0",
  "craft-gif",
  "craft-image-codecs",
  "crc32fast",
@@ -3532,6 +3534,8 @@ dependencies = [
 name = "figcraft-text"
 version = "0.21.0"
 dependencies = [
+ "core-foundation 0.10.1",
+ "core-graphics 0.25.0",
  "core-text",
  "craft-font-catalog",
  "figcraft-doc",

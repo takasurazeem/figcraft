@@ -225,6 +225,17 @@ fn font_variations() {
     assert_eq!(v.len(), 2, "{v:?}");
 }
 
+/// A kerning of 0 turns the font's own kerning off; with another one, or none, it stays on.
+#[test]
+fn a_kerning_of_zero_turns_the_fonts_off() {
+    for (kerning, kern) in [(json!(null), None), (json!(0), Some(false)), (json!(0.5), None)] {
+        let mut t = text("T", 0.0, 0.0, 200.0, 50.0, "AVATAR", &[(0, 6, "Helvetica", 40.0, BLACK)]);
+        t["attributedString"]["attributes"][0]["attributes"]["kerning"] = kerning.clone();
+        let (doc, _) = open(vec![t]);
+        assert_eq!(data(&doc, "T").features.get("kern").copied(), kern, "{kerning}");
+    }
+}
+
 /// Font references without font data are only the fonts the document uses: no note.
 #[test]
 fn font_references_without_data_are_no_embedded_fonts() {
@@ -280,4 +291,188 @@ fn runs_that_overlap_a_great_deal_stop_being_applied() {
     runs.extend((0..17).map(|i| (0, n, "Helvetica", 11.0 + f64::from(i), BLACK)));
     let (_, warnings) = open(vec![text("Long", 0.0, 0.0, 200.0, 20.0, &"a".repeat(n), &runs)]);
     assert!(warnings.iter().any(|w| w.contains("overlap a great deal")), "{warnings:?}");
+}
+
+/// `runs` of the text "H2O" by their length, each with its font's `featureSettings`.
+fn featured(runs: &[(usize, Value)]) -> (TextData, Vec<String>) {
+    let mut at = 0;
+    let spans: Vec<_> = runs
+        .iter()
+        .map(|(len, _)| {
+            at += len;
+            (at - len, *len, "Helvetica", 14.0, BLACK)
+        })
+        .collect();
+    let mut t = text("Water", 0.0, 0.0, 200.0, 20.0, "H2O", &spans);
+    for (i, (_, settings)) in runs.iter().enumerate() {
+        t["attributedString"]["attributes"][i]["attributes"]["MSAttributedStringFontAttribute"]["attributes"]["featureSettings"] = settings.clone();
+    }
+    let (doc, warnings) = open(vec![t]);
+    (data(&doc, "Water").clone(), warnings)
+}
+
+/// A registry feature, as the file writes it.
+fn feature(kind: u32, selector: u32) -> Value {
+    json!({"CTFeatureTypeIdentifier": kind, "CTFeatureSelectorIdentifier": selector})
+}
+
+#[test]
+fn font_features_are_kept() {
+    let (td, warnings) = featured(&[(
+        3,
+        json!([
+            feature(35, 32),
+            feature(6, 0),
+            feature(1, 3),
+            {"CTFeatureOpenTypeTag": "zero", "CTFeatureOpenTypeValue": 1},
+            {"CTFeatureOpenTypeTag": "calt", "CTFeatureOpenTypeValue": 0},
+            // None of these name a feature.
+            feature(35, 0),
+            feature(9999, 1),
+            {"CTFeatureOpenTypeTag": "too long"},
+            "junk"
+        ]),
+    )]);
+    let got: Vec<(&str, bool)> = td.features.iter().map(|(t, on)| (t.as_str(), *on)).collect();
+    assert_eq!(got, [("calt", false), ("liga", false), ("ss16", true), ("tnum", true), ("zero", true)]);
+    assert!(!warnings.iter().any(|w| w.contains("font features")), "{warnings:?}");
+}
+
+/// Raised and lowered characters are a run's own; the rest is one set for the text, which says so.
+#[test]
+fn font_features_of_later_runs() {
+    use figcraft_doc::TextPosition;
+    let (td, warnings) = featured(&[(1, json!([feature(10, 1)])), (1, json!([feature(10, 2)])), (1, json!([]))]);
+    let at = |i: usize| td.runs.iter().find(|r| r.start <= i && i < r.end).map_or(&td.style, |r| &r.style).position;
+    assert_eq!([at(0), at(1), at(2)], [TextPosition::Superscript, TextPosition::Subscript, TextPosition::None]);
+    assert!(!warnings.iter().any(|w| w.contains("font features")), "{warnings:?}");
+    let (td, warnings) = featured(&[(1, json!([feature(35, 2)])), (2, json!([]))]);
+    assert_eq!(td.features.get("ss01"), Some(&true));
+    assert!(warnings.iter().any(|w| w.contains("font features")), "{warnings:?}");
+    // Turned off and not set aren't the same.
+    let (td, warnings) = featured(&[(1, json!([feature(1, 3)])), (2, json!([]))]);
+    assert_eq!(td.features.get("liga"), Some(&false));
+    assert!(warnings.iter().any(|w| w.contains("font features")), "{warnings:?}");
+}
+
+/// A run with more features than a text keeps, or many settings that name none, still has its
+/// superscript, wherever it is in the list.
+#[test]
+fn many_font_features_leave_the_position() {
+    let tag = |i: usize| json!({"CTFeatureOpenTypeTag": format!("aa{i:02}"), "CTFeatureOpenTypeValue": 1});
+    let raised = std::iter::once(feature(10, 1));
+    let features: Vec<Vec<Value>> = vec![
+        raised.clone().chain((0..70).map(tag)).collect(),
+        (0..70).map(tag).chain(raised.clone()).collect(),
+        (0..70).map(|_| feature(9999, 1)).chain(raised).collect(),
+    ];
+    for f in features {
+        let (td, _) = featured(&[(1, json!(f))]);
+        assert_eq!(td.style.position, figcraft_doc::TextPosition::Superscript, "{f:?}");
+    }
+}
+
+/// Sketch draws a text's letters as shapes, not with the system's text drawing, where the text is an
+/// operand of a combined shape or all of one, masks, is turned, or has fills that blend with each other.
+#[test]
+fn texts_drawn_as_shapes_are_marked() {
+    use figcraft_doc::TextOutlined::{Letters, No, Shape};
+    let label = |name: &str| text(name, 0.0, 0.0, 40.0, 20.0, "Hg", &[(0, 2, "Helvetica", 14.0, BLACK)]);
+    let group = |name: &str, layers: Vec<Value>| {
+        let mut g = group(name, 0.0, 0.0, 40.0, 20.0, layers);
+        g["_class"] = json!("shapeGroup");
+        g["style"] = json!({"_class": "style", "fills": [solid_fill(0.0, 0.0, 0.0, 1.0)]});
+        g
+    };
+    let mut cut = label("Operand");
+    cut["booleanOperation"] = json!(1);
+    let (mut mask, mut turned, mut blended) = (label("Mask"), label("Turned"), label("Blended"));
+    mask["hasClippingMask"] = json!(true);
+    turned["rotation"] = json!(360);
+    let mut over = solid_fill(1.0, 0.0, 0.0, 1.0);
+    over["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": 2, "opacity": 1});
+    blended["style"]["fills"] = json!([solid_fill(0.0, 0.0, 1.0, 1.0), over]);
+    let layers = vec![
+        label("Plain"),
+        turned,
+        blended,
+        group("Only", vec![label("Inside")]),
+        group("Several", vec![rect("Box", 0.0, 0.0, 40.0, 20.0), cut]),
+        mask,
+    ];
+    // A shadow that is off changes nothing, and a blend mode of the layer's own stays.
+    let mut multiplied = layers[2].clone();
+    (multiplied["name"], multiplied["do_objectID"]) = (json!("Multiplied"), json!("Multiplied"));
+    multiplied["style"]["shadows"] =
+        json!([{"_class": "shadow", "isEnabled": false, "blurRadius": 4, "color": {"red": 0, "green": 0, "blue": 0, "alpha": 1}}]);
+    multiplied["style"]["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": 2, "opacity": 1});
+    let mut layers = layers;
+    layers.insert(3, multiplied);
+    let (doc, _) = open(layers);
+    let how = |name: &str| data(&doc, name).outlined;
+    assert_eq!(how("Multiplied"), Letters);
+    assert_eq!(doc.nodes().find(|n| n.name == "Multiplied").unwrap().blend, figcraft_doc::color::BlendMode::Multiply);
+    assert_eq!(["Plain", "Turned", "Blended", "Only", "Operand", "Mask"].map(how), [No, Letters, Letters, Shape, Letters, Letters]);
+    assert_eq!(doc.nodes().find(|n| n.name == "Blended").unwrap().blend, figcraft_doc::color::BlendMode::Normal, "in a group of its own");
+}
+
+/// Lines lower than the font's own have no extra height to put below the text: it stays where it is
+/// around them. Above it, they still lack it.
+#[test]
+fn a_line_lower_than_the_fonts_puts_nothing_below() {
+    for (behaviour, want) in [(0, 97.6), (1, 100.0), (2, 100.0)] {
+        let mut t = text("T", 0.0, 100.0, 100.0, 30.0, "Hg", &[(0, 2, "Helvetica", 14.0, BLACK)]);
+        t["lineSpacingBehaviour"] = json!(behaviour);
+        let a = &mut t["attributedString"]["attributes"][0]["attributes"]["paragraphStyle"];
+        // 4.8 less than 14 × 1.2.
+        (a["maximumLineHeight"], a["minimumLineHeight"]) = (json!(12), json!(12));
+        let (doc, _) = open(vec![t]);
+        let y = doc.world_transform(doc.nodes().find(|n| n.name == "T").unwrap().id).as_coeffs()[5];
+        assert!((y - want).abs() < 1e-6, "{behaviour}: {y}, not {want}");
+    }
+}
+
+/// A text whose fills are all switched off shows in its text colour.
+#[test]
+fn a_text_with_its_fills_off_keeps_its_colour() {
+    let label = |id: &str, on: bool| {
+        let mut fill = solid_fill(0.0, 0.0, 1.0, 1.0);
+        fill["isEnabled"] = json!(on);
+        styled(text(id, 0.0, 0.0, 80.0, 20.0, "Go", &[(0, 2, "Helvetica", 14.0, [1.0, 0.0, 0.0, 1.0])]), "fills", json!([fill]))
+    };
+    let z = sketch_zip("2025.1", 173, document(&["P"]), &[page("P", "Page", vec![label("Off", false), label("On", true)])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let shown = |name: &str| {
+        let n = doc.nodes().find(|n| n.name == name).unwrap();
+        n.fills.iter().filter(|f| f.visible).map(|f| format!("{:?}", f.kind)).collect::<Vec<_>>()
+    };
+    let (off, on) = (shown("Off"), shown("On"));
+    assert_eq!((off.len(), on.len()), (1, 1));
+    assert!(off[0].contains("r: 1.0") && on[0].contains("b: 1.0"), "{off:?} {on:?}");
+}
+
+/// A text has one switch for all its runs: only where each of them has a kerning of 0 is it off.
+#[test]
+fn a_kerning_of_zero_in_one_run_of_two_leaves_the_fonts_on() {
+    for (second, kern) in [(json!(0), Some(false)), (json!(null), None)] {
+        let mut t = text("T", 0.0, 0.0, 200.0, 50.0, "AVATAR", &[(0, 3, "Helvetica", 40.0, BLACK), (3, 3, "Helvetica", 20.0, BLACK)]);
+        for (run, kerning) in [json!(0), second].into_iter().enumerate() {
+            t["attributedString"]["attributes"][run]["attributes"]["kerning"] = kerning;
+        }
+        let (doc, _) = open(vec![t]);
+        assert_eq!(data(&doc, "T").features.get("kern").copied(), kern);
+    }
+}
+
+/// A weight goes in the place of the one the font's name has; a name without one is regular as it is.
+#[test]
+fn a_font_name_takes_another_weight() {
+    let cases = [
+        ("SFPro-RegularItalic", "Bold", "SFPro-BoldItalic"),
+        ("Inter-Bold", "Regular", "Inter-Regular"),
+        ("CourierNewPSMT", "Regular", "CourierNewPSMT"),
+    ];
+    for (name, weight, want) in cases {
+        assert_eq!(super::text::with_weight(name, weight), want);
+    }
 }

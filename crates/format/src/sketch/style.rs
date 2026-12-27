@@ -22,11 +22,13 @@ pub(crate) const MORE_BORDERS: &str = "sketchMoreBorders";
 /// `w`×`h`. Lists the style doesn't have are left as they are.
 pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonMap<String, Value>) {
     let fills = fills(cx, style, w, h);
-    if !fills.is_empty() {
+    // A text without a fill that is on keeps its own colour.
+    let on = || fills.iter().any(|f| f.get("visible").and_then(Value::as_bool) != Some(false));
+    if !fills.is_empty() && (node.get("type").and_then(Value::as_str) != Some("TEXT") || on()) {
         node.insert("fills".into(), Value::Array(fills));
     }
     borders(cx, style, w, h, node);
-    let effects = effects(cx, style);
+    let effects = effects(cx, style, w, h);
     if !effects.is_empty() {
         node.insert("effects".into(), Value::Array(effects));
     }
@@ -42,8 +44,25 @@ pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonM
 
 /// A style's fills as REST paints.
 pub(crate) fn fills(cx: &mut Cx, style: &Value, w: f64, h: f64) -> Vec<Value> {
-    // Tints (`layeringType` 1) colour the layers inside; they aren't paints of the layer.
-    list(style, "fills").iter().filter(|f| f.get("layeringType").and_then(Value::as_i64) != Some(1)).filter_map(|f| paint(cx, f, w, h)).collect()
+    let glass = has_glass(style);
+    let painted = |f: &&Value| match f.get("layeringType").and_then(Value::as_i64) {
+        // A tint colours the layers inside; it isn't a paint of the layer.
+        Some(1) => false,
+        // Kept in the file, but not drawn on a layer without glass.
+        Some(2 | 3) => glass,
+        _ => true,
+    };
+    list(style, "fills").iter().filter(painted).filter_map(|f| paint(cx, f, w, h)).collect()
+}
+
+/// Whether a style's layer is glass: an enabled blur of `type` 4.
+fn has_glass(style: &Value) -> bool {
+    let many = style.get("blurs").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().take(MAX_LIST);
+    style
+        .get("blur")
+        .into_iter()
+        .chain(many)
+        .any(|b| b.get("isEnabled").and_then(Value::as_bool) == Some(true) && b.get("type").and_then(Value::as_i64) == Some(4))
 }
 
 /// A style's borders as REST paints.
@@ -92,8 +111,10 @@ fn paint(cx: &mut Cx, f: &Value, w: f64, h: f64) -> Option<Value> {
             let mut p = json!({"type": "IMAGE", "imageRef": r});
             match f.get("patternFillType").and_then(Value::as_i64).unwrap_or(1) {
                 0 => {
+                    let (r, pixels) = super::pdf_image::tiled(r);
+                    p["imageRef"] = json!(r);
                     p["scaleMode"] = json!("TILE");
-                    p["scalingFactor"] = json!(num(f, "patternTileScale").filter(|s| *s > 0.0).unwrap_or(1.0));
+                    p["scalingFactor"] = json!(num(f, "patternTileScale").filter(|s| *s > 0.0).unwrap_or(1.0) / pixels);
                 }
                 2 => {
                     p["scaleMode"] = json!("STRETCH");
@@ -287,8 +308,8 @@ fn stroke_shape(b: &Value, node: &mut JsonMap<String, Value>) {
     }
 }
 
-/// Shadows, inner shadows and the blur as REST effects.
-pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
+/// Shadows, inner shadows and the blur of a `w`×`h` layer as REST effects.
+pub(crate) fn effects(cx: &mut Cx, style: &Value, w: f64, h: f64) -> Vec<Value> {
     let mut out = Vec::new();
     for (key, ty) in [("shadows", "DROP_SHADOW"), ("innerShadows", "INNER_SHADOW")] {
         for s in list(style, key) {
@@ -297,11 +318,15 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
             let mut c = s.get("color").and_then(color).unwrap_or_else(|| json!({"r": 0.0, "g": 0.0, "b": 0.0, "a": 0.5}));
             let o = s.get("contextSettings").and_then(|c| num(c, "opacity")).unwrap_or(1.0).clamp(0.0, 1.0);
             c["a"] = json!(c["a"].as_f64().unwrap_or(1.0) * o);
+            let blend = s.get("contextSettings").and_then(|c| c.get("blendMode")).and_then(Value::as_i64).and_then(blend);
             out.push(json!({
                 "type": ty,
+                "blendMode": blend,
                 "visible": s.get("isEnabled").and_then(Value::as_bool).unwrap_or(true),
-                "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, 1e6),
+                "radius": num(s, "blurRadius").unwrap_or(0.0).clamp(0.0, 100.0),
                 "spread": num(s, "spread").unwrap_or(0.0),
+                // Sketch casts a shadow from the layer's outline, filled solid (measured).
+                "shadowFromOutline": ty == "DROP_SHADOW",
                 "offset": {"x": num(s, "offsetX").unwrap_or(0.0), "y": num(s, "offsetY").unwrap_or(0.0)},
                 "color": c,
             }));
@@ -318,13 +343,7 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
         match b.get("type").and_then(Value::as_i64).unwrap_or(0) {
             0 => out.push(json!({"type": "LAYER_BLUR", "visible": true, "radius": deviation})),
             3 => out.push(background_blur(b, deviation)),
-            4 => out.push(json!({
-                "type": "GLASS",
-                "visible": true,
-                "radius": radius,
-                "refraction": num(b, "distortion").unwrap_or(0.5).clamp(0.0, 1.0),
-                "depth": num(b, "depth").unwrap_or(0.5).clamp(0.0, 1.0),
-            })),
+            4 => out.push(glass(b, deviation, w, h)),
             kind => {
                 // A motion blur softens an edge across it as much as a Gaussian one of the same
                 // radius; a zoom blur about as much as a plain blur of half its radius.
@@ -337,11 +356,40 @@ pub(crate) fn effects(cx: &mut Cx, style: &Value) -> Vec<Value> {
     out
 }
 
+/// How soft the edge of a glass of `depth` 1 is, in pixels, on a layer whose shorter side is
+/// [`GLASS_FULL`] or more; on a smaller one as much less.
+const GLASS_SOFT: f64 = 10.0;
+
+/// The shorter side of the smallest layer whose glass is as soft as on any larger one.
+const GLASS_FULL: f64 = 80.0;
+
+/// A glass on a `w`×`h` layer. It frosts as Sketch's blurs do (`frost`), splits colours only by
+/// its chromatic aberration and draws no light rim of its own (kits draw theirs with shadows).
+///
+/// Its lens pulls the backdrop towards the layer's centre ([`figcraft_doc::Glass::pull`]), measured
+/// on synthetic files with a position-coded backdrop, of several sizes, depths and distortions.
+fn glass(b: &Value, frost: f64, w: f64, h: f64) -> Value {
+    let share = |k: &str, neutral: f64| num(b, k).unwrap_or(neutral).clamp(0.0, 1.0);
+    json!({
+        "type": "GLASS",
+        "visible": true,
+        "radius": frost,
+        "lightIntensity": 0,
+        "dispersion": share("chromaticAberrationMultiplier", 0.0),
+        "refraction": share("distortion", 0.5),
+        "depth": share("depth", 0.5).max(0.1) * GLASS_SOFT * (w.min(h) / GLASS_FULL).clamp(0.0, 1.0),
+        "pull": true,
+        "saturation": num(b, "saturation").unwrap_or(1.0),
+        "brightness": (num(b, "brightness").unwrap_or(1.0) - 1.0) / 2.0,
+    })
+}
+
 /// A background blur; a progressive one (`isProgressive`) ramps along its gradient, whose stops'
 /// opacity scales the radius at each end.
 fn background_blur(b: &Value, radius: f64) -> Value {
     let g = b.get("gradient").filter(|_| b.get("isProgressive").and_then(Value::as_bool) == Some(true));
-    let Some(g) = g else { return json!({"type": "BACKGROUND_BLUR", "visible": true, "radius": radius}) };
+    let saturation = num(b, "saturation").unwrap_or(1.0);
+    let Some(g) = g else { return json!({"type": "BACKGROUND_BLUR", "visible": true, "radius": radius, "saturation": saturation}) };
     let stops = g.get("stops").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let at = |s: Option<&Value>| s.and_then(|s| s.get("color")).and_then(|c| num(c, "alpha")).unwrap_or(1.0).clamp(0.0, 1.0) * radius;
     let end = |k: &str, d: (f64, f64)| {
@@ -356,6 +404,7 @@ fn background_blur(b: &Value, radius: f64) -> Value {
         "radius": at(stops.last()),
         "startOffset": end("from", (0.5, 0.0)),
         "endOffset": end("to", (0.5, 1.0)),
+        "saturation": saturation,
     })
 }
 

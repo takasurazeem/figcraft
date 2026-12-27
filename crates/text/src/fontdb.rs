@@ -115,6 +115,8 @@ pub struct Face {
     pub ascent: f64,
     pub descent: f64,
     pub line_gap: f64,
+    /// How high the font says its tallest glyph reaches, in font units (`head`'s bounds).
+    pub top: f64,
     pub cap_height: f64,
     pub x_height: f64,
     pub underline_pos: f64,
@@ -133,6 +135,8 @@ pub struct Face {
     pub instances: Vec<NamedInstance>,
     /// The `trak` table's normal track: (size in points, tracking in font units), by size.
     track: Vec<(f64, f64)>,
+    /// See [`Face::names_small_o`].
+    small_o: OnceLock<bool>,
     charmap: HashMap<u32, u32>,
     outlines: Mutex<HashMap<(u32, Coords), Arc<BezPath>>>,
     advances: Mutex<HashMap<(u32, Coords), f64>>,
@@ -170,7 +174,8 @@ impl Face {
                 })
                 .unwrap_or(0.0)
         };
-        units * size / self.upem
+        // Between two sizes it goes by whole units, as Apple's engine does.
+        units.trunc() * size / self.upem
     }
 
     pub fn from_bytes(bytes: FontBytes, index: u32, family_override: Option<&str>, style_override: Option<&str>) -> Option<Face> {
@@ -182,7 +187,8 @@ impl Face {
         let m = f.metrics(Size::unscaled(), LocationRef::default());
         let attrs = f.attributes();
         let hb = harfrust::FontRef::from_index(data, index).ok()?;
-        let shaper = harfrust::ShaperData::new(&hb);
+        let untracked = without_tracking(&f, data, index);
+        let shaper = harfrust::ShaperData::new(&untracked.as_deref().and_then(|d| harfrust::FontRef::from_index(d, index).ok()).unwrap_or(hb));
         let upem = f64::from(m.units_per_em.max(1));
         let ascent = f64::from(m.ascent);
         let descent = -f64::from(m.descent);
@@ -199,7 +205,8 @@ impl Face {
         layout_features.dedup();
         let charmap: HashMap<u32, u32> = f.charmap().mappings().map(|(c, g)| (c, g.to_u32())).collect();
         let (axes, instances) = variation_info(&f);
-        let track = f.data_for_tag(skrifa::Tag::new(b"trak")).map(|t| normal_track(t.as_bytes())).unwrap_or_default();
+        // As the platform's text engine and the shaper: a `trak` table counts only next to a `STAT` one.
+        let track = f.data_for_tag(skrifa::Tag::new(b"trak")).filter(|_| has_table(b"STAT")).map(|t| normal_track(t.as_bytes())).unwrap_or_default();
         let bitmap_strikes = has_table(b"sbix") || has_table(b"CBDT") || has_table(b"EBDT");
         let colr = has_table(b"COLR");
         let under = m.underline.map(|d| (f64::from(d.offset), f64::from(d.thickness))).unwrap_or((-upem * 0.1, upem * 0.06));
@@ -233,6 +240,7 @@ impl Face {
             ascent,
             descent,
             line_gap: f64::from(m.leading),
+            top: m.bounds.map_or(ascent, |b| f64::from(b.y_max)),
             cap_height: m.cap_height.map(f64::from).filter(|v| *v > 0.0).unwrap_or(ascent * 0.72),
             x_height: m.x_height.map(f64::from).filter(|v| *v > 0.0).unwrap_or(ascent * 0.5),
             underline_pos: under.0,
@@ -245,6 +253,7 @@ impl Face {
             track,
             axes,
             instances,
+            small_o: OnceLock::new(),
             charmap,
             bytes,
             outlines: Mutex::new(HashMap::new()),
@@ -267,6 +276,17 @@ impl Face {
     /// Whether the face's GSUB or GPOS table has feature `tag` (e.g. `b"smcp"`, `b"kern"`).
     pub fn has_feature(&self, tag: &[u8; 4]) -> bool {
         self.layout_features.binary_search(tag).is_ok()
+    }
+
+    /// Whether the font names a glyph `o`: fonts can leave their glyphs' names out (`post` table,
+    /// version 3). Fonts with PostScript outlines count as naming theirs.
+    pub(crate) fn names_small_o(&self) -> bool {
+        *self.small_o.get_or_init(|| {
+            let Ok(f) = skrifa::FontRef::from_index(self.bytes.data(), self.index) else { return false };
+            let named =
+                |g: u32| f.post().ok().and_then(|p| p.glyph_name(skrifa::raw::types::GlyphId16::new(u16::try_from(g).ok()?)).map(|n| n == "o"));
+            f.glyf().is_err() || named(self.glyph_for('o')) == Some(true)
+        })
     }
 
     /// The face's GSUB and GPOS feature tags.
@@ -327,6 +347,21 @@ impl Face {
     /// Horizontal advance in font units at the default instance.
     pub fn advance(&self, gid: u32) -> f64 {
         self.advance_at(gid, &no_coords())
+    }
+
+    /// What a variable font's shaping rounds off glyph `gid`'s advance at variation `coords`: the
+    /// part of its change from the default instance under a font unit.
+    pub fn advance_fraction(&self, gid: u32, coords: &Coords) -> f64 {
+        use skrifa::raw::TableProvider;
+        let gid = GlyphId::new(gid);
+        let Ok(f) = skrifa::FontRef::from_index(self.bytes.data(), self.index) else { return 0.0 };
+        if let Ok(hvar) = f.hvar() {
+            return hvar.advance_delta(gid, coords).map_or(0.0, |d| d.to_f64() - f64::from(d.to_i32()));
+        }
+        // Without that table the glyph's own variations move the points its advance lies between,
+        // each rounded.
+        let moved = || f.gvar().ok()?.phantom_point_deltas(&f.glyf().ok()?, &f.loca(None).ok()?, coords, gid).ok()?;
+        moved().map_or(0.0, |[left, right, ..]| (right.x.to_f64() - left.x.to_f64()) - f64::from(right.x.to_i32().saturating_sub(left.x.to_i32())))
     }
 
     /// Horizontal advance in font units at variation `coords`.
@@ -566,6 +601,32 @@ fn name_string(f: &skrifa::FontRef, id: StringId) -> Option<String> {
     let s: String = f.localized_strings(id).english_or_first()?.chars().collect();
     let s = s.trim().to_string();
     (!s.is_empty()).then_some(s)
+}
+
+/// `data`, whose face `index` is `f`, without that face's `trak` table, for a face whose tracking the
+/// shaper would add to its advances (it does where a `STAT` table is there too): shaping doesn't know
+/// the text's size and would take every text for 12-point text. Only [`Face::tracking`] reads the
+/// table then. `None` for any other face. The shaper's data keeps the places of a face's tables and
+/// not the bytes, so the copy goes once that is made. The table stays under a tag nothing reads, the
+/// next one in the directory's order.
+fn without_tracking(f: &skrifa::FontRef, data: &[u8], index: u32) -> Option<Vec<u8>> {
+    let has = |tag| f.table_directory().table_records().iter().any(|r| r.tag() == skrifa::Tag::new(tag));
+    if !has(b"trak") || !has(b"STAT") {
+        return None;
+    }
+    let directory = match data.get(..4)? {
+        b"ttcf" => {
+            let at = usize::try_from(index).ok()?.checked_mul(4)?.checked_add(12)?;
+            usize::try_from(u32::from_be_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?)).ok()?
+        }
+        _ => 0,
+    };
+    // The directory's records are 16 bytes each, after a header of 12, and start with the tag.
+    let count = data.get(directory.checked_add(4)?..directory.checked_add(6)?).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))?;
+    let record = (0..count).map(|i| directory + 12 + i * 16).find(|at| data.get(*at..at + 4) == Some(b"trak"))?;
+    let mut copy = data.to_vec();
+    copy.get_mut(record..record + 4)?.copy_from_slice(b"tral");
+    Some(copy)
 }
 
 /// The normal (0) horizontal track of a `trak` table: (size, tracking in font units) by size. Empty

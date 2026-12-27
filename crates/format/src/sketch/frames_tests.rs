@@ -49,6 +49,7 @@ fn corners_from_the_style() {
     assert_eq!(node(&doc, "Each").corners.radii, [1.0, 2.0, 3.0, 4.0]);
     assert_eq!(node(&doc, "Smooth").corners.radii, [12.0; 4]);
     assert!((node(&doc, "Smooth").corners.smoothing - 0.6).abs() < 1e-9);
+    assert!(node(&doc, "Smooth").corners.smooth_by_side && !node(&doc, "Each").corners.smooth_by_side);
     assert_eq!(node(&doc, "Each").corners.smoothing, 0.0);
     assert_eq!(node(&doc, "Card").corners.radii, [16.0; 4]);
 }
@@ -148,6 +149,36 @@ fn pins_and_sizing_resize_instances() {
     let b = doc.world_bounds(r.id).unwrap();
     assert!((b.x0 - 20.0).abs() < 0.5 && (b.width() - 100.0).abs() < 0.5, "{b:?}");
     assert!((b.y0 - 18.0).abs() < 0.5 && (b.height() - 24.0).abs() < 0.5, "{b:?}");
+}
+
+/// A layer of a fixed size pinned on both sides stretches between them, one in a group that is
+/// too. With `resizingConstraint` alone (older files) it scales.
+#[test]
+fn a_layer_pinned_on_both_sides_stretches_between_them() {
+    let pinned = |mut l: Value| {
+        (l["horizontalPins"], l["verticalPins"]) = (json!(5), json!(5));
+        l
+    };
+    let boxes = |layer: Value| {
+        let mut m = master("M", "S", "Box", 200.0, 100.0, vec![layer]);
+        m["groupBehavior"] = json!(1);
+        let places = vec![instance("I", "S", 0.0, 0.0, 400.0, 160.0, &[])];
+        let z = sketch_zip("2026.3.1", 196, document(&["P", "S"]), &[page("P", "Page", places), page("S", "Symbols", vec![m])], &[]);
+        let (doc, _) = import(&z, "f").unwrap();
+        let inst = doc.nodes().find(|n| n.name == "I").unwrap();
+        let r = doc.subtree(inst.id).into_iter().filter_map(|i| doc.node(i)).find(|n| n.name == "R").unwrap();
+        let b = doc.world_bounds(r.id).unwrap();
+        [b.x0, b.y0, b.x1, b.y1].map(f64::round)
+    };
+    // 20 from the left, 80 from the right, 30 from the top and 30 from the bottom.
+    assert_eq!(boxes(pinned(rect("R", 20.0, 30.0, 100.0, 40.0))), [20.0, 30.0, 320.0, 130.0]);
+    let group = pinned(json!({"_class": "group", "do_objectID": "G", "name": "G", "isVisible": true,
+        "frame": {"_class": "rect", "x": 10.0, "y": 10.0, "width": 110.0, "height": 60.0},
+        "layers": [pinned(rect("R", 10.0, 20.0, 100.0, 40.0))]}));
+    assert_eq!(boxes(group), [20.0, 30.0, 320.0, 130.0]);
+    let mut old = rect("R", 20.0, 30.0, 100.0, 40.0);
+    old["resizingConstraint"] = json!(0);
+    assert_eq!(boxes(old), [40.0, 48.0, 240.0, 112.0]);
 }
 
 #[test]
@@ -277,7 +308,7 @@ fn clipping_masters_clip_their_layers_not_their_borders() {
     m["groupBehavior"] = json!(1);
     m["clippingBehavior"] = json!(1);
     m["style"]["borders"] = json!([border(2, 6.0), border(0, 2.0), border(2, 3.0), border(1, 1.0)]);
-    m["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "radii": [8], "style": 0});
+    m["style"]["corners"] = json!({"_class": "MSImmutableStyleCorners", "radii": [8], "style": 1, "smoothing": 0.6});
     let mut m = stack(m, 0, 0, 0, 0.0, [10.0; 4]);
     m["horizontalSizing"] = json!(1);
     m["verticalSizing"] = json!(1);
@@ -301,6 +332,7 @@ fn clipping_masters_clip_their_layers_not_their_borders() {
         assert_eq!(names, ["Content", copy.as_str(), copy.as_str(), copy.as_str(), copy.as_str()], "{}", n.name);
         let content = kids[0];
         assert!(content.clip && content.corners.radii == [8.0; 4], "{}: {content:?}", n.name);
+        assert_eq!(content.corners, n.corners, "{}: the clip is the shape's", n.name);
         assert!(content.layout.is_some() && !content.child_layout.absolute, "{}: the stack is the frame's", n.name);
         assert_eq!(content.layout.as_ref().unwrap().padding, [10.0; 4]);
         assert_eq!(doc.node(content.children[0]).unwrap().name, "Dot");
@@ -351,6 +383,50 @@ fn fills_of_graphics_and_instances_are_tints() {
     assert_eq!(solid_of(in_instance(&doc, "Own", "Glyph")), Some([0.0, 0.0, 1.0]));
     assert!(doc.nodes().find(|n| n.name == "Own").unwrap().fills.is_empty());
     assert_eq!(solid_of(in_instance(&doc, "Via", "Glyph")), Some([0.0, 1.0, 0.0]));
+}
+
+/// `color:fill-<n>` gives the n-th fill of a frame, a shape or a nested instance another colour.
+/// An instance's fills are its master's: they paint its background, never tint its layers, and a
+/// fill the master doesn't have adds none. An instance names its own fills by its own id; the one
+/// around it wins.
+#[test]
+fn fill_color_overrides_by_index() {
+    let (black, blue) = (solid_fill(0.0, 0.0, 0.0, 1.0), solid_fill(0.0, 0.0, 1.0, 1.0));
+    let mut tile = styled(group("Tile", 0.0, 0.0, 40.0, 40.0, vec![]), "fills", json!([black, blue]));
+    tile["groupBehavior"] = json!(1);
+    let shape = styled(rect("Shape", 50.0, 0.0, 40.0, 40.0), "fills", json!([black, blue]));
+    let leaf = styled(rect("Leaf", 5.0, 5.0, 30.0, 30.0), "fills", json!([black]));
+    let mut icon = styled(master("MI", "SI", "Icon", 40.0, 40.0, vec![leaf]), "fills", json!([blue]));
+    icon["groupBehavior"] = json!(1);
+    icon["includeBackgroundColorInInstance"] = json!(true);
+    icon["includeBackgroundColorInExport"] = json!(true);
+    let own = instance("Own", "SI", 150.0, 0.0, 40.0, 40.0, &[("Own_color:fill-0", color(1.0, 1.0, 0.0, 1.0))]);
+    let mut card = master("MC", "SC", "Card", 200.0, 40.0, vec![tile, shape, instance("Nested", "SI", 100.0, 0.0, 40.0, 40.0, &[]), own]);
+    card["groupBehavior"] = json!(1);
+    let (red, green) = (color(1.0, 0.0, 0.0, 1.0), color(0.0, 1.0, 0.0, 1.0));
+    let over = |name: &str, prop: &str, c: &Value| {
+        let of = |layer: &str| format!("{layer}_color:{prop}");
+        let (a, b, n, o) = (of("Tile"), of("Shape"), of("Nested"), of("Own"));
+        instance(name, "SC", 0.0, 0.0, 200.0, 40.0, &[(&a, c.clone()), (&b, c.clone()), (&n, c.clone()), (&o, c.clone())])
+    };
+    let via = instance("Path", "SC", 0.0, 0.0, 200.0, 40.0, &[("Nested/Leaf_color:fill-0", green.clone())]);
+    let doc = open_symbols(vec![over("First", "fill-0", &red), over("Second", "fill-1", &green), via], vec![icon, card]);
+    let fills = |inst: &str, name: &str| -> Vec<[f32; 3]> {
+        let paint = |p: &figcraft_doc::color::Paint| match &p.kind {
+            figcraft_doc::color::PaintKind::Solid { color } => Some([color.r, color.g, color.b]),
+            _ => None,
+        };
+        in_instance(&doc, inst, name).fills.iter().filter_map(paint).collect()
+    };
+    let (black, red, green, blue) = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    for layer in ["Tile", "Shape"] {
+        assert_eq!(fills("First", layer), [red, blue], "{layer}");
+        assert_eq!(fills("Second", layer), [black, green], "{layer}");
+    }
+    assert_eq!((fills("First", "Nested"), fills("First", "Leaf")), (vec![red], vec![black]));
+    assert_eq!((fills("Second", "Nested"), fills("Second", "Leaf")), (vec![blue], vec![black]));
+    assert_eq!((fills("Path", "Nested"), fills("Path", "Leaf")), (vec![blue], vec![green]));
+    assert_eq!((fills("Path", "Own"), fills("First", "Own")), (vec![[1.0, 1.0, 0.0]], vec![red]));
 }
 
 #[test]
@@ -425,6 +501,38 @@ fn layering_type_decides_tint_or_background() {
     assert_eq!(solid_of(doc.nodes().find(|n| n.name == "C").unwrap()), Some([1.0, 0.0, 0.0]));
 }
 
+/// A frame, master or artboard on the page that leaves its background out of its export (a master, of
+/// its instances) keeps it on the canvas. Its tint still colours its layers, and a frame inside it keeps its own background.
+#[test]
+fn a_background_left_out_of_the_export_shows_on_the_canvas_only() {
+    let fill = |kind: i64, c: [f64; 3]| with(solid_fill(c[0], c[1], c[2], 1.0), "layeringType", json!(kind));
+    let red = || json!([fill(0, [1.0, 0.0, 0.0])]);
+    let left_out = |l: Value| with(l, "includeBackgroundColorInExport", json!(false));
+    let dot = styled(rect("Dot", 0.0, 0.0, 10.0, 10.0), "fills", json!([solid_fill(0.0, 0.0, 0.0, 1.0)]));
+    let inner = left_out(styled(frame_group("Inner", 0.0, 0.0, 20.0, 20.0, vec![]), "fills", red()));
+    let both = json!([fill(0, [1.0, 0.0, 0.0]), fill(1, [0.0, 0.0, 1.0])]);
+    let board = with(artboard("Board", "Board", 0.0, 200.0, 50.0, 50.0, vec![]), "hasBackgroundColor", json!(true));
+    let board = with(board, "backgroundColor", color(1.0, 0.0, 0.0, 1.0));
+    let mut main = master("M", "S", "Main", 50.0, 50.0, vec![]);
+    main["groupBehavior"] = json!(1);
+    main["style"]["fills"] = red();
+    let mut own = with(main.clone(), "do_objectID", json!("M2"));
+    (own["name"], own["symbolID"], own["includeBackgroundColorInInstance"]) = (json!("Own"), json!("S2"), json!(false));
+    let (doc, _) = open(vec![
+        with(own, "includeBackgroundColorInExport", json!(true)),
+        left_out(styled(frame_group("Out", 0.0, 0.0, 50.0, 50.0, vec![dot]), "fills", both)),
+        with(styled(frame_group("In", 100.0, 0.0, 50.0, 50.0, vec![inner]), "fills", red()), "includeBackgroundColorInExport", json!(true)),
+        left_out(board),
+        left_out(main),
+    ]);
+    let exported = doc.for_export();
+    for (name, shown) in [("Out", false), ("In", true), ("Board", false), ("Main", false), ("Own", false), ("Inner", true)] {
+        assert_eq!(solid_of(node(&doc, name)), Some([1.0, 0.0, 0.0]), "{name} on the canvas");
+        assert_eq!(node(&exported, name).fills.iter().any(|f| f.visible && f.opacity > 0.0), shown, "{name} in an export");
+    }
+    assert_eq!(solid_of(node(&exported, "Dot")), Some([0.0, 0.0, 1.0]));
+}
+
 #[test]
 fn inner_shadows_in_the_shadow_list() {
     let mut sh =
@@ -471,7 +579,7 @@ fn tints_keep_opacity() {
 
 #[test]
 fn glass_and_progressive_blurs() {
-    let glass = json!({"_class": "blur", "isEnabled": true, "type": 4, "radius": 10, "distortion": 0.6, "depth": 0.7, "center": "{0.5, 0.5}"});
+    let glass = json!({"_class": "blur", "isEnabled": true, "type": 4, "radius": 10, "distortion": 0.6, "depth": 0.7, "saturation": 1.8, "center": "{0.5, 0.5}"});
     let prog = json!({"_class": "blur", "isEnabled": true, "type": 3, "radius": 24, "isProgressive": true, "center": "{0.5, 0.5}",
         "gradient": {"_class": "gradient", "gradientType": 0, "from": "{0.5, 0}", "to": "{0.5, 1}", "stops": [
             {"_class": "gradientStop", "position": 0, "color": color(0.0, 0.0, 0.0, 1.0)}, {"_class": "gradientStop", "position": 1, "color": color(0.0, 0.0, 0.0, 0.0)}]}});
@@ -479,11 +587,34 @@ fn glass_and_progressive_blurs() {
         styled(rect("Glass", 0.0, 0.0, 40.0, 40.0), "blurs", json!([glass])),
         styled(rect("Prog", 50.0, 0.0, 40.0, 40.0), "blurs", json!([prog])),
     ]);
-    assert!(matches!(node(&doc, "Glass").effects[0].kind, figcraft_doc::EffectKind::Glass(_)), "{warnings:?}");
+    let figcraft_doc::EffectKind::Glass(g) = &node(&doc, "Glass").effects[0].kind else { panic!("not glass: {warnings:?}") };
+    assert_eq!(g.saturation, 1.8);
     let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, "Prog").effects[0].kind else { panic!("not a background blur") };
     assert_eq!(b.blur_type, figcraft_doc::BlurType::Progressive);
     // Sketch's radius is the blur's standard deviation; FigCraft's twice it.
     assert_eq!((b.start_radius, b.radius), (48.0, 0.0));
+}
+
+/// A glass frosts like a background blur of the same Sketch radius, has no light rim and splits
+/// colours only as far as its chromatic aberration.
+#[test]
+fn glass_adds_no_rim_and_frosts_like_a_blur() {
+    let blur = |ty: i64, aberration: f64| json!({"_class": "blur", "isEnabled": true, "type": ty, "radius": 12, "chromaticAberrationMultiplier": aberration});
+    let (doc, _) = open(vec![
+        styled(rect("Plain", 0.0, 0.0, 40.0, 40.0), "blurs", json!([blur(4, 0.0)])),
+        styled(rect("Fringed", 50.0, 0.0, 40.0, 40.0), "blurs", json!([blur(4, 0.5)])),
+        styled(rect("Blur", 100.0, 0.0, 40.0, 40.0), "blurs", json!([blur(3, 0.0)])),
+    ]);
+    let glass = |name: &str| match &node(&doc, name).effects[0].kind {
+        figcraft_doc::EffectKind::Glass(g) => g.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, "Blur").effects[0].kind else { panic!("not a background blur") };
+    let (plain, fringed) = (glass("Plain"), glass("Fringed"));
+    assert_eq!(plain.frost, b.radius);
+    assert_eq!(plain.light_intensity, 0.0);
+    assert_eq!(plain.dispersion, 0.0);
+    assert!(fringed.dispersion > plain.dispersion, "{fringed:?}");
 }
 
 /// Angled (2), inside-square (3) and inside-arc (4) corners stay a rectangle with that corner
@@ -579,6 +710,28 @@ fn group_fills_tint_only_from_sketch_64() {
     assert_eq!(solid_of(node(&make(124), "Dot")), Some([0.0, 0.0, 0.0]));
 }
 
+/// Sketch sizes a stack that fits its content by the items that fill it too: the tallest item of a
+/// row keeps its height where it is one of those, as nothing else holds the row at that height.
+#[test]
+fn an_item_filling_a_stack_that_fits_it_keeps_its_size() {
+    use figcraft_doc::Sizing;
+    // The filling item's height, whether it is shown, the row's height → the item's sizing.
+    let cases =
+        [(36.0, true, 40.0, Sizing::Fixed), (28.0, true, 32.0, Sizing::Fill), (36.0, false, 32.0, Sizing::Fill), (36.0, true, 50.0, Sizing::Fill)];
+    for (height, shown, row_height, want) in cases {
+        for fits in [true, false] {
+            let fixed = rect("Fixed", 0.0, 4.0, 28.0, 28.0);
+            let mut fills = with(rect("Fills", 28.0, 4.0, 28.0, height), "verticalSizing", json!(2));
+            fills["isVisible"] = json!(shown);
+            let row = stack(frame_group("Row", 0.0, 0.0, 56.0, row_height, vec![fills, fixed]), 0, 0, 0, 0.0, [0.0, 4.0, 0.0, 0.0]);
+            let row = with(row, "verticalSizing", json!(i64::from(fits)));
+            let (doc, _) = open(vec![row]);
+            let want = if fits { want } else { Sizing::Fill };
+            assert_eq!(node(&doc, "Fills").child_layout.sizing_v, want, "{height} in {row_height}, shown: {shown}, fits: {fits}");
+        }
+    }
+}
+
 /// A stretching stack (`alignItems` 3) fills its items across, fixed and hugging ones too.
 #[test]
 fn stretching_stacks_fill_items_across() {
@@ -597,4 +750,129 @@ fn stretching_stacks_fill_items_across() {
     assert_eq!(sizing("Start", "Fixed"), LayoutSizing::Fixed);
     assert_eq!(sizing("Stretch", "Fixed"), LayoutSizing::Fill);
     assert_eq!(sizing("Stretch", "Hug"), LayoutSizing::Fill);
+}
+
+/// Sketch casts shadows from the outline (measured): a frame's spreads clipping its content or not.
+#[test]
+fn a_frames_shadow_spreads_clipping_or_not() {
+    let shadow =
+        json!({"_class": "shadow", "isEnabled": true, "blurRadius": 0, "offsetX": 0, "offsetY": 0, "spread": 4, "color": color(0.0, 0.0, 0.0, 1.0)});
+    let mut layers = Vec::new();
+    for (name, clipping) in [("Loose", 2), ("Clipping", 1)] {
+        let mut f = styled(frame_group(name, 0.0, 0.0, 50.0, 50.0, vec![]), "shadows", json!([shadow]));
+        f["clippingBehavior"] = json!(clipping);
+        layers.push(f);
+    }
+    let (doc, _) = open(layers);
+    assert_eq!((node(&doc, "Loose").clip, node(&doc, "Clipping").clip), (false, true));
+    for name in ["Loose", "Clipping"] {
+        let n = node(&doc, name);
+        let figcraft_doc::EffectKind::DropShadow(s) = &n.effects[0].kind else { panic!("{name}: no shadow") };
+        assert!(s.from_outline, "{name}");
+        assert_eq!(n.shadow_spread(s), 4.0, "{name}");
+    }
+}
+
+/// Sketch 2025+: fills with `layeringType` 2 and 3 are in the file but aren't drawn, on a frame or in
+/// an instance of a master. On glass they stay.
+#[test]
+fn fills_that_only_the_file_has_are_not_painted() {
+    let fill = |kind: i64, c: [f64; 3]| with(solid_fill(c[0], c[1], c[2], 1.0), "layeringType", json!(kind));
+    let fills = || json!([fill(0, [1.0, 0.0, 0.0]), fill(2, [1.0, 1.0, 1.0]), fill(3, [0.0, 1.0, 0.0])]);
+    let frame = |id: &str, x: f64| styled(frame_group(id, x, 0.0, 50.0, 50.0, vec![]), "fills", fills());
+    let glass = json!([{"_class": "blur", "isEnabled": true, "type": 4, "radius": 8}]);
+    let mut m = master("M", "S", "Main", 50.0, 50.0, vec![]);
+    m["groupBehavior"] = json!(1);
+    (m["includeBackgroundColorInInstance"], m["includeBackgroundColorInExport"]) = (json!(true), json!(true));
+    m["style"]["fills"] = fills();
+    let layers = vec![frame("Plain", 0.0), styled(frame("Glass", 100.0), "blurs", glass), instance("Copy", "S", 200.0, 0.0, 50.0, 50.0, &[])];
+    let doc = open_symbols(layers, vec![m]);
+    for (name, painted) in [("Plain", 1), ("Main", 1), ("Copy", 1), ("Glass", 3)] {
+        let n = node(&doc, name);
+        assert_eq!((n.fills.len(), solid_of(n)), (painted, Some([1.0, 0.0, 0.0])), "{name}");
+    }
+}
+
+/// A background blur keeps how colourful it makes what it blurs, a progressive one too.
+#[test]
+fn background_blurs_keep_their_saturation() {
+    let blur = |extra: serde_json::Value| {
+        let mut b = json!({"_class": "blur", "isEnabled": true, "type": 3, "radius": 10, "center": "{0.5, 0.5}", "motionAngle": 0});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!([b])
+    };
+    let gradient = json!({"_class": "gradient", "from": "{0.5, 0}", "to": "{0.5, 1}", "stops": []});
+    let (doc, _) = open(vec![
+        styled(rect("Plain", 0.0, 0.0, 40.0, 40.0), "blurs", blur(json!({}))),
+        styled(rect("Vivid", 50.0, 0.0, 40.0, 40.0), "blurs", blur(json!({"saturation": 1.8}))),
+        styled(rect("Fading", 100.0, 0.0, 40.0, 40.0), "blurs", blur(json!({"saturation": 0.5, "isProgressive": true, "gradient": gradient}))),
+    ]);
+    for (name, want) in [("Plain", 1.0), ("Vivid", 1.8), ("Fading", 0.5)] {
+        let figcraft_doc::EffectKind::BackgroundBlur(b) = &node(&doc, name).effects[0].kind else { panic!("not a background blur") };
+        assert_eq!(b.saturation, want, "{name}");
+    }
+}
+
+/// A glass pulls the backdrop by its distortion, whatever the layer's size, and the edge of its lens is
+/// as soft as its depth and the layer's shorter side say, never quite sharp.
+#[test]
+fn glass_pulls_by_its_distortion_and_is_soft_by_its_depth() {
+    let glass = |distortion: f64, depth: f64| json!([{"_class": "blur", "isEnabled": true, "type": 4, "radius": 0, "distortion": distortion, "depth": depth, "brightness": 1.2}]);
+    let (doc, _) = open(vec![
+        styled(rect("Thin", 0.0, 0.0, 200.0, 40.0), "blurs", glass(0.2, 0.9)),
+        styled(rect("Large", 0.0, 60.0, 200.0, 160.0), "blurs", glass(0.2, 0.9)),
+        styled(rect("Weak", 0.0, 230.0, 200.0, 160.0), "blurs", glass(0.1, 0.5)),
+        styled(rect("Flat", 0.0, 400.0, 200.0, 160.0), "blurs", glass(0.2, 0.0)),
+    ]);
+    for (name, refraction, depth) in [("Thin", 0.2, 4.5), ("Large", 0.2, 9.0), ("Weak", 0.1, 5.0), ("Flat", 0.2, 1.0)] {
+        let figcraft_doc::EffectKind::Glass(g) = &node(&doc, name).effects[0].kind else { panic!("{name} is not glass") };
+        assert!(g.pull && (g.brightness - 0.1).abs() < 1e-9, "{name}: {g:?}");
+        assert!((g.refraction - refraction).abs() < 1e-9 && (g.depth - depth).abs() < 1e-9, "{name}: {g:?}");
+    }
+}
+
+/// A hidden item of a stack takes no place in it, unless it says it keeps it: that one is there
+/// with nothing to see.
+#[test]
+fn a_hidden_item_can_keep_its_place_in_a_stack() {
+    let hidden = |id: &str, x: f64, keeps: bool| {
+        let mut l = with(rect(id, x, 0.0, 20.0, 20.0), "isVisible", json!(false));
+        l["flexItem"] = json!({"_class": "MSImmutableFlexItem", "preserveSpaceWhenHidden": keeps});
+        l
+    };
+    let items = vec![hidden("Kept", 0.0, true), hidden("Gone", 0.0, false), rect("Shown", 20.0, 0.0, 20.0, 20.0)];
+    let row = stack(frame_group("Row", 0.0, 0.0, 40.0, 20.0, items), 0, 0, 0, 0.0, [0.0; 4]);
+    let z = sketch_zip("2026.1", 190, document(&["P"]), &[page("P", "Page", vec![row])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let named = |name: &str| doc.nodes().find(|n| n.name == name).unwrap();
+    assert_eq!((named("Kept").visible, named("Kept").opacity), (true, 0.0));
+    assert!(!named("Gone").visible);
+    assert_eq!(named("Shown").opacity, 1.0);
+}
+
+/// A stack's last item can be a mask with nothing after it to clip: it takes one place, not a
+/// second for the mask itself.
+#[test]
+fn a_mask_that_clips_nothing_takes_one_place_in_a_stack() {
+    let red = json!([solid_fill(1.0, 0.0, 0.0, 1.0)]);
+    let mut last = styled(rect("Last", 24.0, 0.0, 20.0, 20.0), "fills", red);
+    last["hasClippingMask"] = json!(true);
+    let row = stack(frame_group("Row", 0.0, 0.0, 44.0, 20.0, vec![rect("First", 0.0, 0.0, 20.0, 20.0), last]), 0, 0, 0, 4.0, [0.0; 4]);
+    let z = sketch_zip("2026.1", 190, document(&["P"]), &[page("P", "Page", vec![row])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let row = doc.nodes().find(|n| n.name == "Row").unwrap();
+    let items: Vec<_> = row.children.iter().filter_map(|c| doc.node(*c)).map(|n| (n.name.as_str(), n.is_mask)).collect();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(items.contains(&("Last", false)), "{items:?}");
+}
+
+/// A stack's gap can be negative: its items lap over each other.
+#[test]
+fn a_negative_gap_laps_the_items() {
+    let items = vec![rect("A", 0.0, 0.0, 20.0, 20.0), rect("B", 14.0, 0.0, 20.0, 20.0)];
+    let row = stack(frame_group("Row", 0.0, 0.0, 34.0, 20.0, items), 0, 0, 0, -6.0, [0.0; 4]);
+    let z = sketch_zip("2026.1", 190, document(&["P"]), &[page("P", "Page", vec![row])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let row = doc.nodes().find(|n| n.name == "Row").unwrap();
+    assert_eq!(row.layout.as_ref().unwrap().gap, -6.0);
 }

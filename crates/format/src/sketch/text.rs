@@ -39,6 +39,15 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
         .collect();
     let base = styles.first().map(|s| s.2.clone()).or_else(|| fallback.map(|f| type_style(cx, f))).unwrap_or_else(|| type_style(cx, &json!({})));
     let mut style = base.clone();
+    // The layer has one set of features for all its runs: the pairs lose their kerning only where
+    // every run turns it off.
+    let off = |s: &Value| s["opentypeFlags"]["kern"] == json!(0);
+    if off(&style)
+        && !styles.iter().all(|(_, _, s)| off(s))
+        && let Some(flags) = style["opentypeFlags"].as_object_mut()
+    {
+        flags.remove("kern");
+    }
     let mut fills = None;
     if let Some(m) = style.as_object_mut() {
         fills = m.remove("fills");
@@ -79,6 +88,9 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
     node.insert("style".into(), style);
     if let Some(f) = fills {
         node.insert("fills".into(), f);
+    }
+    if styles.iter().any(|(_, _, s)| super::font_features::differ(s, &base)) {
+        cx.warn("text whose runs turn on different font features takes the first run's throughout");
     }
     // Runs that differ from the first: a style id per UTF-16 unit.
     let mut ids = vec![0u64; units];
@@ -123,7 +135,8 @@ pub(crate) fn baseline_shift(l: &Value) -> f64 {
     let extra = (line - size * 1.2).clamp(-1e4, 1e4);
     match l.get("lineSpacingBehaviour").and_then(Value::as_i64) {
         Some(0) => extra / 2.0,
-        Some(1) => -extra / 2.0,
+        // A line lower than the font's has nothing to put below.
+        Some(1) => -extra.max(0.0) / 2.0,
         _ => 0.0,
     }
 }
@@ -141,6 +154,7 @@ pub(crate) fn type_style(cx: &mut Cx, a: &Value) -> Value {
     // Every field is written, neutral when the run has none: a run's style starts from the text's
     // (its first run's), and an unwritten field would keep that one's value.
     s["fontVariations"] = font.and_then(|f| f.get("variation")).and_then(variations).unwrap_or_else(|| json!({}));
+    s["opentypeFlags"] = super::font_features::flags(font.and_then(|f| f.get("featureSettings")));
     let p = a.get("paragraphStyle");
     let line = |k: &str| p.and_then(|p| p.get(k)).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
     if let Some(lh) = line("maximumLineHeight").or_else(|| line("minimumLineHeight")) {
@@ -149,7 +163,13 @@ pub(crate) fn type_style(cx: &mut Cx, a: &Value) -> Value {
     } else {
         s["lineHeightUnit"] = json!("INTRINSIC_%");
     }
-    s["letterSpacing"] = json!(a.get("kerning").and_then(Value::as_f64).filter(|k| k.is_finite()).unwrap_or(0.0).clamp(-1e4, 1e4));
+    let kerning = a.get("kerning").and_then(Value::as_f64).filter(|k| k.is_finite());
+    s["letterSpacing"] = json!(kerning.unwrap_or(0.0).clamp(-1e4, 1e4));
+    // The attribute goes to the system's text drawing as it is. There a value adds to the font's
+    // own kerning, and 0, unlike none, turns that off.
+    if kerning == Some(0.0) {
+        s["opentypeFlags"]["kern"] = json!(0);
+    }
     let set = |k: &str| a.get(k).and_then(Value::as_i64).is_some_and(|v| v != 0);
     s["textDecoration"] = json!(if set("underlineStyle") {
         "UNDERLINE"
@@ -170,6 +190,71 @@ pub(crate) fn type_style(cx: &mut Cx, a: &Value) -> Value {
     }
     s["fills"] = json!([paint]);
     s
+}
+
+/// Text layer `l` (Sketch JSON) with the size, weight and alignment `get` has for all of it.
+pub(super) fn restyle<'v>(l: &mut Value, get: impl Fn(&str) -> Option<&'v Value>) {
+    let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|s: &f64| s.is_finite() && *s > 0.0);
+    let size = get("textSize").and_then(number);
+    let weight = get("textWeight").and_then(|w| w.get("NSCTFontWeightTrait")).and_then(Value::as_f64).map(weight_name);
+    let align = get("textHAlign").and_then(Value::as_str).and_then(|a| ["left", "right", "center", "justified"].iter().position(|n| *n == a));
+    if size.is_none() && weight.is_none() && align.is_none() {
+        return;
+    }
+    // Text without runs has its look in the style alone.
+    let style = l.get_mut("style").and_then(|s| s.get_mut("textStyle")).and_then(|t| t.get_mut("encodedAttributes")).map(std::mem::take);
+    let mut style = style.unwrap_or_default();
+    let runs = l.get_mut("attributedString").and_then(|a| a.get_mut("attributes")).and_then(Value::as_array_mut);
+    let each = runs.into_iter().flatten().filter_map(|r| r.get_mut("attributes"));
+    for a in each.chain([&mut style]).filter_map(Value::as_object_mut) {
+        if let Some(font) = a.get_mut("MSAttributedStringFontAttribute").and_then(|f| f.get_mut("attributes")).and_then(Value::as_object_mut) {
+            if let Some(size) = size {
+                font.insert("size".into(), json!(size));
+            }
+            if let Some(weight) = weight
+                && let Some(name) = font.get("name").and_then(Value::as_str).map(|n| with_weight(n, weight))
+            {
+                font.insert("name".into(), json!(name));
+            }
+        }
+        if let Some(align) = align {
+            let p = a.entry("paragraphStyle").or_insert_with(|| json!({"_class": "paragraphStyle"}));
+            if let Some(p) = p.as_object_mut() {
+                p.insert("alignment".into(), json!(align));
+            }
+        }
+    }
+    if let Some(s) = l.get_mut("style").and_then(|s| s.get_mut("textStyle")).and_then(|t| t.get_mut("encodedAttributes")) {
+        *s = style;
+    }
+}
+
+/// The name of the weight a font trait names on Apple's scale from -1 to 1.
+fn weight_name(trait_value: f64) -> &'static str {
+    const WEIGHTS: [(f64, &str); 9] = [
+        (-0.8, "Ultralight"),
+        (-0.6, "Thin"),
+        (-0.4, "Light"),
+        (0.0, "Regular"),
+        (0.23, "Medium"),
+        (0.3, "Semibold"),
+        (0.4, "Bold"),
+        (0.56, "Heavy"),
+        (0.62, "Black"),
+    ];
+    let off = |w: f64| (w - trait_value).abs();
+    WEIGHTS.iter().min_by(|a, b| off(a.0).total_cmp(&off(b.0))).map_or("Regular", |w| w.1)
+}
+
+/// PostScript name `ps` in another weight: "SFPro-RegularItalic" in Bold is "SFPro-BoldItalic". One without
+/// a style ("CourierNewPSMT") is the regular one already.
+pub(super) fn with_weight(ps: &str, weight: &str) -> String {
+    if weight == "Regular" && !ps.contains('-') {
+        return ps.to_string();
+    }
+    let (family, style) = ps.split_once('-').unwrap_or((ps, ""));
+    let slant = ["Italic", "Oblique"].into_iter().find(|s| style.ends_with(s)).unwrap_or("");
+    format!("{family}-{weight}{slant}")
 }
 
 /// A font's `variation` (axis values keyed by the axis tag read as a big-endian number, as Apple's

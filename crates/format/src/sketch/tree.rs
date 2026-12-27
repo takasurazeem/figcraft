@@ -193,6 +193,7 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         "group" | "graphic" => "GROUP",
         // Shapes whose points were moved are paths.
         "rectangle" | "oval" if bool_field(l, "edited") == Some(true) => "VECTOR",
+        "rectangle" if !super::path::fills_box(l) => "VECTOR",
         "rectangle" | "bitmap" => "RECTANGLE",
         "oval" => "ELLIPSE",
         "slice" => "SLICE",
@@ -217,7 +218,8 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         super::text::node(cx, l, &mut node);
     }
     if ty == "VECTOR" {
-        let shape = super::path::shape(cx, l, w, h)?;
+        let rounded = (class == "rectangle").then(|| style_radii(l)).flatten();
+        let shape = super::path::shape(cx, rounded.as_ref().unwrap_or(l), w, h)?;
         super::path::put_shape(cx, shape, &mut node);
     }
     mask(l, &mut node);
@@ -291,9 +293,24 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         node.insert("children".into(), Value::Array(kids));
         super::stack::apply(l, &mut node);
     }
+    if root {
+        keep_out_of_export(l, &mut node);
+    }
     // A shape group's operand is wrapped (if at all) once the group's own style replaced its own.
     let node = if cx.operand_fill.is_some() { node } else { bordered(cx, node) };
     Some(fade(cx, l, node, world, w, h))
+}
+
+/// Mark the background of `node`, made from `l` on a page, where `l` leaves it out of its export. (Frames
+/// inside others keep theirs in it, whatever they say.) A symbol keeps out of exports what it keeps
+/// out of its instances, too.
+pub(super) fn keep_out_of_export(l: &Value, node: &mut JsonMap<String, Value>) {
+    let out = |k: &str| bool_field(l, k) == Some(false);
+    if out("includeBackgroundColorInExport") || out("includeBackgroundColorInInstance") {
+        for f in node.get_mut("fills").and_then(Value::as_array_mut).into_iter().flatten() {
+            f["showInExport"] = json!(false);
+        }
+    }
 }
 
 /// Layer `node` with a progressive opacity (Fade: the style's `contextSettings` with
@@ -342,8 +359,20 @@ pub(crate) fn is_frame(l: &Value) -> bool {
     matches!(l.get("groupBehavior").and_then(Value::as_i64), Some(1 | 2)) || l.get("clippingBehavior").and_then(Value::as_i64) == Some(1)
 }
 
+/// Rectangle `l` with the radii its style has for its corners on its points, where those have them in
+/// files without such a style. `None` for one without.
+fn style_radii(l: &Value) -> Option<Value> {
+    let radii: Vec<f64> = l.get("style")?.get("corners")?.get("radii")?.as_array()?.iter().filter_map(Value::as_f64).collect();
+    let mut l = l.clone();
+    for (i, p) in l.get_mut("points")?.as_array_mut()?.iter_mut().enumerate() {
+        p["cornerRadius"] = json!(radii.get(i).or(radii.first())?);
+    }
+    Some(l)
+}
+
 /// Corners kept in the style (Sketch 2025+: one radius for all, or one per corner from the top
-/// left, clockwise) on shapes and frames that have corners; smooth corners keep their smoothing,
+/// left, clockwise) on shapes and frames that have corners; smooth corners keep their smoothing
+/// (on each side as far as it has room, so a capsule's ends ease into its long sides),
 /// and angled, inside-square and inside-arc corners stay live as that corner style.
 pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
     let Some(c) = l.get("style").and_then(|s| s.get("corners")) else { return };
@@ -374,10 +403,12 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
         }
     }
     match c.get("style").and_then(Value::as_i64) {
-        // Smooth: its smoothing applies.
+        // Smooth: its smoothing applies, which files kept only later; it was always 60% before.
         Some(1) => {
-            if let Some(sm) = c.get("smoothing").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            let smoothing = c.get("smoothing").map_or(Some(0.6), Value::as_f64);
+            if let Some(sm) = smoothing.filter(|v| v.is_finite()) {
                 node.insert("cornerSmoothing".into(), json!(sm.clamp(0.0, 1.0)));
+                node.insert("cornerSmoothingBySide".into(), json!(true));
             }
         }
         Some(2) => _ = node.insert("cornerStyle".into(), json!("chamfer")),
@@ -385,6 +416,16 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
         Some(4) => _ = node.insert("cornerStyle".into(), json!("concave")),
         _ => {}
     }
+}
+
+/// Whether `node` has several fills, one of them with a blend mode of its own, and no effect: behind
+/// glass or a blur the fills blend with what those show.
+fn blended_fills(node: &JsonMap<String, Value>) -> bool {
+    let fills = node.get("fills").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let shows = |v: &&Value| v.get("visible").and_then(Value::as_bool) != Some(false);
+    let bare = node.get("effects").and_then(Value::as_array).is_none_or(|e| !e.iter().any(|e| shows(&e)));
+    let mut fills = fills.iter().filter(shows);
+    bare && fills.clone().count() > 1 && fills.any(|f| f.get("blendMode").and_then(Value::as_str).is_some_and(|b| b != "NORMAL"))
 }
 
 /// Layer `l`'s style into `node`, and its links to the styles made from its shared style.
@@ -395,6 +436,19 @@ pub(crate) fn styles(cx: &mut Cx, l: &Value, w: f64, h: f64, node: &mut JsonMap<
     }
     if let Some(st) = l.get("style") {
         super::style::apply(cx, st, w, h, node);
+        // A text whose fills blend with each other is painted through its letters' outlines, not by the
+        // system's text drawing, in a group of its own. One in a combined shape is that shape's path.
+        if str_field(l, "_class") == Some("text") && blended_fills(node) {
+            super::path::outlined(node, "LETTERS");
+            // (One with a blend mode of its own is a group already.)
+            if matches!(node.get("blendMode").and_then(Value::as_str), None | Some("PASS_THROUGH")) {
+                node.insert("blendMode".into(), json!("NORMAL"));
+            }
+        }
+    }
+    // So is one that is turned, if only all the way round.
+    if str_field(l, "_class") == Some("text") && l.get("rotation").and_then(Value::as_f64).is_some_and(|r| r != 0.0) {
+        super::path::outlined(node, "LETTERS");
     }
     cx.shared.link(&cx.style_defs, l, node);
     // Borders split over copies aren't the shared style's border colours on the layer itself.
@@ -751,7 +805,7 @@ fn clipped_content(node: &mut JsonMap<String, Value>, abs: &Value) {
     content.insert("constraints".into(), json!({"horizontal": "LEFT_RIGHT", "vertical": "TOP_BOTTOM"}));
     content.insert("clipsContent".into(), json!(true));
     content.insert("fills".into(), json!([]));
-    for k in ["cornerRadius", "rectangleCornerRadii", "cornerSmoothing", "cornerStyle"] {
+    for k in ["cornerRadius", "rectangleCornerRadii", "cornerSmoothing", "cornerSmoothingBySide", "cornerStyle"] {
         if let Some(v) = node.get(k) {
             content.insert(k.into(), v.clone());
         }
@@ -876,6 +930,8 @@ pub(crate) fn extras(cx: &mut Cx, l: &Value, h: f64, node: &mut JsonMap<String, 
 /// A clipping mask's flag and kind (outline or alpha).
 pub(crate) fn mask(l: &Value, node: &mut JsonMap<String, Value>) {
     if bool_field(l, "hasClippingMask") == Some(true) {
+        // A text that clips does it with its outlines.
+        super::path::outlined(node, "LETTERS");
         node.insert("isMask".into(), json!(true));
         node.insert("maskType".into(), json!(if l.get("clippingMaskMode").and_then(Value::as_i64) == Some(1) { "ALPHA" } else { "VECTOR" }));
     }
@@ -941,22 +997,26 @@ pub(crate) fn local(l: &Value, w: f64, h: f64) -> Affine {
 /// A layer's pins as a `resizingConstraint` mask. Sketch 2025 and newer keep them in
 /// `horizontalPins`/`verticalPins` (bits: 1 the start, 4 the end) and `horizontalSizing`/
 /// `verticalSizing` (fixed and fit keep the size; fill and relative don't), with
-/// `resizingConstraint` left at 63.
+/// `resizingConstraint` left at 63. There, the pins of both sides win over a fixed size: the layer
+/// stretches between them.
 pub(crate) fn pin_mask(l: &Value) -> i64 {
     if l.get("horizontalPins").is_none() && l.get("horizontalSizing").is_none() {
         return l.get("resizingConstraint").and_then(Value::as_i64).unwrap_or(63);
     }
     let int = |k: &str| l.get(k).and_then(Value::as_i64).unwrap_or(0);
-    let fixed = |k: &str| matches!(int(k), 0 | 1);
+    let keeps = |sizing: &str, pins: &str| match int(sizing) {
+        0 => int(pins) & 5 != 5,
+        s => s == 1,
+    };
     let mut mask = 63;
     // A cleared bit pins: right 1, width 2, left 4, bottom 8, height 16, top 32.
     for (on, bit) in [
         (int("horizontalPins") & 1 != 0, 4),
         (int("horizontalPins") & 4 != 0, 1),
-        (fixed("horizontalSizing"), 2),
+        (keeps("horizontalSizing", "horizontalPins"), 2),
         (int("verticalPins") & 1 != 0, 32),
         (int("verticalPins") & 4 != 0, 8),
-        (fixed("verticalSizing"), 16),
+        (keeps("verticalSizing", "verticalPins"), 16),
     ] {
         if on {
             mask &= !bit;
@@ -1021,8 +1081,9 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
     // (ends a mask chain, is a drawn copy of the mask after it, the node)
     let built: Vec<(bool, bool, Value)> = layers(l)
         .iter()
-        .flat_map(|c| {
-            let breaks = bool_field(c, "shouldBreakMaskChain") == Some(true) || bool_field(c, "hasClippingMask") == Some(true);
+        .enumerate()
+        .flat_map(|(at, c)| {
+            let breaks = breaks_chain(c);
             let Some(n) = layer(cx, c, world, depth + 1, root) else { return Vec::new() };
             // Sketch also draws a mask with its own style, under what it clips; a FigCraft mask
             // only clips, so a plain copy of it goes underneath, with its border copies (see
@@ -1030,7 +1091,8 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             // draws: `bordered` wraps it with its border copies (a shape group's here, a layer's
             // already in `layer`).
             // The copy ends an earlier mask's chain as the mask itself would.
-            let copy = match drawn_mask(&n) {
+            // A copy of an instance holds a copy of all in it: one inside another each time doubles that.
+            let copy = match drawn_mask(&n).filter(|_| afford_mask(cx, &n)) {
                 Some(Value::Object(m)) => Some(Value::Object(bordered(cx, m))),
                 _ => None,
             };
@@ -1043,7 +1105,15 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
                 }
                 other => other,
             };
+            // One that clips nothing takes no second place in a stack.
+            let clips = || matches!(layers(l).get(at + 1), Some(next) if !breaks_chain(next));
             match copy {
+                Some(mut copy) if super::stack::is_stack(l) && !clips() => {
+                    for k in ["id", "name"] {
+                        copy[k] = n[k].clone();
+                    }
+                    vec![(breaks, false, copy)]
+                }
                 Some(copy) => vec![(breaks, true, copy), (breaks, false, n)],
                 None => vec![(breaks, false, n)],
             }
@@ -1110,7 +1180,13 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
     out
 }
 
-/// A plain copy of outline mask `n` when its style shows something (fills, borders or effects).
+/// Whether `l` ends the mask chain of the layers under it.
+fn breaks_chain(l: &Value) -> bool {
+    bool_field(l, "shouldBreakMaskChain") == Some(true) || bool_field(l, "hasClippingMask") == Some(true)
+}
+
+/// A plain copy of outline mask `n` when its style shows something (fills, borders or effects), or,
+/// for an instance, its layers do.
 /// An alpha mask only masks.
 fn drawn_mask(n: &Value) -> Option<Value> {
     if n.get("isMask").and_then(Value::as_bool) != Some(true) || n.get("maskType").and_then(Value::as_str) == Some("ALPHA") {
@@ -1118,7 +1194,8 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     }
     let shows =
         |key: &str| n.get(key).and_then(Value::as_array).is_some_and(|l| l.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
-    if !(shows("fills") || shows("strokes") || shows("effects")) {
+    let holds = n.get("type").and_then(Value::as_str) == Some("INSTANCE") && shows("children");
+    if !(holds || shows("fills") || shows("strokes") || shows("effects")) {
         return None;
     }
     let mut copy = n.clone();
@@ -1129,6 +1206,22 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     let name = m.get("name").and_then(Value::as_str).unwrap_or("Mask").to_string();
     m.insert("name".into(), json!(format!("{name} (drawn)")));
     Some(copy)
+}
+
+/// Count the copy of the instance `n` drawn under what it masks against the file's layer and work
+/// budgets: whether it may be made. Other masks hold no layers.
+fn afford_mask(cx: &mut Cx, n: &Value) -> bool {
+    if n.get("type").and_then(Value::as_str) != Some("INSTANCE") {
+        return true;
+    }
+    let (layers, work) = (layers_in(n, 0), super::symbols::weight(n, 0));
+    if cx.nodes.saturating_add(layers) > cx.max_nodes || work > cx.work_left() {
+        cx.warn("instances used as masks past what the import handles only mask, without being drawn");
+        return false;
+    }
+    cx.nodes += layers;
+    cx.work += work;
+    true
 }
 
 /// A text layer whose string is a binary property list (Sketch 43–47).

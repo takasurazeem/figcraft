@@ -229,6 +229,9 @@ impl<'d> Exporter<'d> {
         match &x.kind {
             EffectKind::DropShadow(sh) | EffectKind::InnerShadow(sh) => {
                 let ty = if matches!(x.kind, EffectKind::DropShadow(_)) { "DROP_SHADOW" } else { "INNER_SHADOW" };
+                if sh.from_outline && x.visible && ty == "DROP_SHADOW" {
+                    self.warn("shadows cast from a layer's outline were written as ordinary ones, cast from what the layer paints");
+                }
                 f.extend([
                     ("type", e(ty)),
                     ("color", color(sh.color)),
@@ -279,6 +282,9 @@ impl<'d> Exporter<'d> {
                     ("specularIntensity", fl(g.light_intensity)),
                     ("chromaticAberration", fl(g.dispersion)),
                 ];
+                if g.saturation != 1.0 {
+                    self.warn("glass saturation is left out: the format has none");
+                }
                 let deep = (g.depth - d.depth).abs() > 1e-6 && (g.refraction - d.refraction).abs() <= 1e-6 && g.depth > 1.0;
                 if deep {
                     glass.push(("refractionRadius", fl(g.depth)));

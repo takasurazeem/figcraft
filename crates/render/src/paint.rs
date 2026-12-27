@@ -38,7 +38,7 @@ pub fn ts_blend(b: BlendMode) -> tiny_skia::BlendMode {
 
 /// The blend modes [`composite`] draws itself rather than through a tiny-skia mode.
 pub fn own_blend(b: BlendMode) -> bool {
-    matches!(b, BlendMode::PlusDarker | BlendMode::PlusLighter)
+    matches!(b, BlendMode::PlusDarker | BlendMode::PlusLighter) || crate::tones::has(ts_blend(b))
 }
 
 /// Draw `src` (top-left at `at`) onto `dst` at `opacity`, blended by `blend`.
@@ -47,9 +47,23 @@ pub fn composite(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, b
         crate::fx::plus_darker(dst, at, src, opacity);
     } else if blend == BlendMode::PlusLighter {
         crate::fx::plus_lighter(dst, at, src, opacity);
+    } else if crate::tones::has(ts_blend(blend)) {
+        crate::tones::blend(dst, at, src, opacity, ts_blend(blend));
     } else {
         let paint = tiny_skia::PixmapPaint { opacity, blend_mode: ts_blend(blend), ..Default::default() };
         dst.draw_pixmap(at.0, at.1, src.as_ref(), &paint, Transform::identity(), None);
+    }
+}
+
+/// [`composite`] on a page that the system's own graphics draw or not
+/// ([`figcraft_doc::Document::system_drawing`]): there plus lighter and plus darker add the
+/// alphas up too.
+pub(crate) fn composite_on(system: bool, dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: BlendMode) {
+    match blend {
+        BlendMode::PlusLighter if system => crate::fx::plus_lighter_adding_alpha(dst, at, src, opacity),
+        BlendMode::PlusDarker if system => crate::fx::plus_darker_adding_alpha(dst, at, src, opacity),
+        _ if system && crate::levels::onto(dst, at, src, opacity, ts_blend(blend)) => {}
+        _ => composite(dst, at, src, opacity, blend),
     }
 }
 
@@ -140,7 +154,8 @@ pub fn prepare(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document) -> Opt
 
 /// [`prepare`] `times.0` seconds into animated GIFs (0: their first frame), with a pattern
 /// source's code shaders `times.1` seconds into theirs; on the canvas (`preview`) a large image
-/// shown smaller than its pixels draws from a smaller copy (see [`still`]).
+/// shown smaller than its pixels draws from a smaller copy (see [`still`]), and a pattern as the canvas
+/// has it ([`crate::pattern::cell_pixmap`]).
 pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, times: (f64, f64), preview: bool) -> Option<Prepared> {
     let (time, shader_time) = times;
     if !paint.visible || paint.opacity <= 0.0 {
@@ -181,10 +196,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
         PaintKind::Image(img) => {
             let (hash, filters) = doc.rendered_image(img);
             let data = doc.images.get(hash);
-            // Only the presenter moves videos on (at 0 they show their first frame, no decoder needed).
-            let time =
-                if time > 0.0 || img.video.playhead.is_some() { crate::images::video_at(img, data, time).map_or(time, |(at, _)| at) } else { time };
-            let moving = crate::images::frame_at(hash, data, filters, doc.color_profile, time);
+            let moving = moving_frame(img, data, time, doc);
             let pm = match &moving {
                 Some(f) => f.clone(),
                 None => still(img, data, w, h, scale, doc, preview)?,
@@ -211,8 +223,43 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
         }
-        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, time, shader_time, op),
+        PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, (time, shader_time), preview, op),
     }
+}
+
+/// The frame image paint `img` shows `time` seconds in, when its image moves (a GIF, a video).
+fn moving_frame(img: &ImagePaint, data: Option<&ImageData>, time: f64, doc: &Document) -> Option<Arc<Pixmap>> {
+    let (hash, filters) = doc.rendered_image(img);
+    // Only the presenter moves videos on (at 0 they show their first frame, no decoder needed).
+    let moves = time > 0.0 || img.video.playhead.is_some();
+    let time = if moves { crate::images::video_at(img, data, time).map_or(time, |(at, _)| at) } else { time };
+    crate::images::frame_at(hash, data, filters, doc.color_profile, time)
+}
+
+/// The image of image paint `img` itself, however small it shows, and where it lies in a `w` × `h`
+/// box (its pixels → the box). `None` for tiles, and where that place isn't one the caller `takes`,
+/// before the image is read if its size is known.
+pub(crate) fn whole_image(
+    img: &ImagePaint,
+    (w, h): (f64, f64),
+    time: f64,
+    doc: &Document,
+    takes: impl FnOnce(Transform) -> bool,
+) -> Option<(Arc<Pixmap>, Transform)> {
+    if img.scale_mode == ImageScaleMode::Tile {
+        return None;
+    }
+    let (hash, filters) = doc.rendered_image(img);
+    let data = doc.images.get(hash);
+    let size = data.map(|d| (f64::from(d.width), f64::from(d.height))).filter(|(iw, ih)| *iw > 0.0 && *ih > 0.0);
+    if size.is_some_and(|(iw, ih)| !takes(image_transform(img, iw, ih, w, h))) {
+        return None;
+    }
+    let pm = moving_frame(img, data, time, doc).or_else(|| crate::images::get(hash, data, filters, doc.color_profile))?;
+    let (pw, ph) = (f64::from(pm.width()), f64::from(pm.height()));
+    let (iw, ih) = crate::images::source_size(data, &pm);
+    let transform = Transform::from_scale((iw / pw) as f32, (ih / ph) as f32).post_concat(image_transform(img, iw, ih, w, h));
+    Some((pm, transform))
 }
 
 /// The pixmap image paint `img` draws in a `w` × `h` box at `scale` device pixels per unit: on the
