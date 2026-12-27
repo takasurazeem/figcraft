@@ -18,11 +18,25 @@ pub(crate) fn draw(src: &Pixmap, (x, y): (f64, f64), (w, h): (f64, f64), (width,
     }
 }
 
+/// `rgba`, the unpremultiplied sRGB pixels of a `w` × `h` picture, premultiplied in Display P3, as the system
+/// converts them. `None` off macOS, and where the system can't.
+pub(crate) fn in_display_p3(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
+    if !figcraft_text::system_ink() || rgba.len() != w as usize * h as usize * 4 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    return mac::in_display_p3(w, h, rgba);
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use std::sync::Arc;
 
-    use core_graphics::base::{kCGImageAlphaPremultipliedLast, kCGRenderingIntentDefault};
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use core_graphics::base::{kCGImageAlphaLast, kCGImageAlphaPremultipliedLast, kCGRenderingIntentDefault};
     use core_graphics::color_space::CGColorSpace;
     use core_graphics::context::CGContext;
     use core_graphics::data_provider::CGDataProvider;
@@ -39,6 +53,25 @@ mod mac {
         let (cw, ch) = (width as usize, height as usize);
         let mut ctx = CGContext::create_bitmap_context(None, cw, ch, 8, cw * 4, &space, kCGImageAlphaPremultipliedLast);
         ctx.draw_image(CGRect::new(&CGPoint::new(x, f64::from(height) - y - h), &CGSize::new(w, h)), &image);
+        ctx.flush();
+        let drawn = ctx.data();
+        if drawn.len() != out.data().len() {
+            return None;
+        }
+        out.data_mut().copy_from_slice(drawn);
+        Some(out)
+    }
+
+    pub fn in_display_p3(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
+        // The names of the framework's constants are what they hold.
+        let space = |name: &'static str| CGColorSpace::create_with_name(CFString::from_static_string(name).as_concrete_TypeRef());
+        let (from, to) = (space("kCGColorSpaceSRGB")?, space("kCGColorSpaceDisplayP3")?);
+        let mut out = Pixmap::new(w, h)?;
+        let (cw, ch) = (w as usize, h as usize);
+        let bytes = CGDataProvider::from_buffer(Arc::new(rgba.to_vec()));
+        let image = CGImage::new(cw, ch, 8, 32, cw * 4, &from, kCGImageAlphaLast, &bytes, false, kCGRenderingIntentDefault);
+        let mut ctx = CGContext::create_bitmap_context(None, cw, ch, 8, cw * 4, &to, kCGImageAlphaPremultipliedLast);
+        ctx.draw_image(CGRect::new(&CGPoint::new(0.0, 0.0), &CGSize::new(f64::from(w), f64::from(h))), &image);
         ctx.flush();
         let drawn = ctx.data();
         if drawn.len() != out.data().len() {

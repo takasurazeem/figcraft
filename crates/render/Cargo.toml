@@ -36,4 +36,5 @@ figcraft-format = { workspace = true, features = ["test-support"] }
 figcraft-doc = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", default-features = false, features = ["link"] }
 core-graphics = { version = "0.25", default-features = false, features = ["link"] }

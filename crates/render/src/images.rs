@@ -229,6 +229,13 @@ impl PixelBytes for StraightImage {
 impl StraightImage {
     fn paint(&self, f: &ImageFilters, profile: ColorProfile) -> Option<Pixmap> {
         let design = !f.is_identity() && !f.model.is_native();
+        if self.srgb
+            && f.is_identity()
+            && profile == ColorProfile::DisplayP3
+            && let Some(p) = crate::system_picture::in_display_p3(self.w, self.h, &self.rgba)
+        {
+            return Some(p);
+        }
         let mut pm = if design {
             let mut bytes = self.rgba.clone();
             let mut adjust = Adjust::new(f);
