@@ -192,6 +192,17 @@ fn embedded_fonts_are_reported() {
     assert!(w.contains("IBM Plex Mono") && w.contains("IBM Plex Sans"), "{w}");
 }
 
+/// Fonts that may be embedded are used while the app runs, and the note says that a saved copy loses them.
+#[test]
+fn usable_embedded_fonts_have_a_note_about_saving() {
+    let mut d = document(&["P"]);
+    d["fontReferences"] = json!([{"_class": "fontReference", "fontFamilyName": "Brand Sans", "options": 3, "fontData": {"_ref": "fonts/abc"}}]);
+    let z = sketch_zip("2026.3.1", 196, d, &[page("P", "Page", vec![])], &[("fonts/abc", b"x")]);
+    let (_, warnings) = import(&z, "f").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("Brand Sans") && w.contains("saved copy")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("doesn't use")), "{warnings:?}");
+}
+
 /// Where Sketch puts a line's extra height: above the text (`lineSpacingBehaviour` 0), below it
 /// (1) or around it (2, like FigCraft); the text layer moves by the difference.
 #[test]

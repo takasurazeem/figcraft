@@ -7,6 +7,7 @@ use figcraft_geom::{Affine, BezPath, Shape};
 use tiny_skia::{FillRule, IntRect, Mask, MaskType, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 use crate::draw::ts_transform;
+use crate::system_path::{Exact, Image};
 
 /// Draws a layer's inner shadows onto a pixmap that has the layer's origin at the given place,
 /// `uncut` or each within the layer's shape.
@@ -32,6 +33,8 @@ pub(crate) struct Surface<'a> {
     /// Cut each inner shadow by the outline on its own, over what the outline left of the fills, as
     /// the system's graphics do: along the edge their alphas add up.
     pub apart: bool,
+    /// The image all this ends up on ([`Image`]).
+    pub on: Option<Image>,
 }
 
 impl Surface<'_> {
@@ -68,7 +71,7 @@ impl Surface<'_> {
         fills: impl Fn(&mut Pixmap, &Path, Affine),
     ) -> bool {
         let Some((edge, area)) = placed(pix, path, xf, system) else { return true };
-        let Some(cover) = covered(&edge, rule, area, system) else { return false };
+        let Some(cover) = covered(Exact { on: self.on, ..Exact::new(&edge, path, xf) }, rule, area, system) else { return false };
         let (x, y) = (area.x(), area.y());
         let paint = |drawn: &mut Pixmap, everywhere: &Path, at: Affine| {
             if let Some((b, _)) = self.back {
@@ -156,7 +159,7 @@ impl Surface<'_> {
         let Some((edge, area)) = placed(layer, path, xf, system) else { return true };
         let (x, y) = (area.x(), area.y());
         let Some(_held) = crate::layer_budget::Held::take(area.width(), area.height(), 4) else { return false };
-        let (Some(was), Some(cover)) = (copy(layer, area), covered(&edge, rule, area, system)) else { return false };
+        let (Some(was), Some(cover)) = (copy(layer, area), covered(Exact::new(&edge, path, xf), rule, area, system)) else { return false };
         let mut drawn = was.clone();
         // What the outline left of an edge pixel, back at full strength.
         for (d, c) in drawn.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(cover.data().as_chunks::<4>().0) {
@@ -202,10 +205,10 @@ fn placed(pix: &Pixmap, path: &BezPath, xf: Affine, system: bool) -> Option<(Pat
 }
 
 /// How much of each pixel of `area` `edge` covers.
-fn covered(edge: &Path, rule: FillRule, area: IntRect, system: bool) -> Option<Pixmap> {
+fn covered(edge: Exact, rule: FillRule, area: IntRect, system: bool) -> Option<Pixmap> {
     let mut cover = Pixmap::new(area.width(), area.height())?;
     let to = Transform::from_translate(-area.x() as f32, -area.y() as f32);
-    crate::fine_edges::fill(&mut cover, edge, &white(), rule, to, system);
+    crate::fine_edges::fill(&mut cover, edge.at_pixel((area.x(), area.y())), &white(), rule, to, system);
     Some(cover)
 }
 
@@ -240,23 +243,38 @@ fn everywhere(cover: &Pixmap, xf: Affine, place: (i32, i32)) -> Option<Path> {
 /// by their rules), cut by that outline to what lies `inside` it or outside where one is given, and
 /// where that is; `None` when it lies off `pix`. How the system's graphics draw a border on one side
 /// of a shape: in a pixel the outline crosses, the share of it the border covers and the share the
-/// shape does multiply.
+/// shape does multiply. `line`: what `band` is the outline of, for the system itself to draw.
 pub(crate) fn border(
     pix: &Pixmap,
-    (band, rule): (&Path, FillRule),
-    cut: Option<(&Path, FillRule, bool)>,
+    (band, rule): (Exact, FillRule),
+    line: Option<(Exact, crate::system_path::Line)>,
+    cut: Option<(Exact, FillRule, bool)>,
     xf: Affine,
 ) -> Option<(Pixmap, (i32, i32))> {
     let t = ts_transform(xf);
-    let area = pixels(band.bounds().transform(t)?, pix)?;
+    let area = pixels(band.path.bounds().transform(t)?, pix)?;
     let place = (area.x(), area.y());
     let t = t.post_translate(-place.0 as f32, -place.1 as f32);
-    let coverage = |p: &Path, rule| {
+    let coverage = |p: Exact, rule| {
         let mut c = Pixmap::new(area.width(), area.height())?;
-        crate::fine_edges::fill(&mut c, p, &white(), rule, t, true);
+        crate::fine_edges::fill(&mut c, p.at_pixel(place), &white(), rule, t, true);
         Some(c)
     };
-    let mut cover = coverage(band, rule)?;
+    let drawn = line.and_then(|(path, line)| {
+        let size = (area.width(), area.height());
+        let levels = crate::system_path::line_cover(
+            path,
+            line,
+            ts_transform(xf),
+            crate::system_path::Rows::Up(path.on.unwrap_or_else(|| Image::of(pix, None))),
+            place,
+            size,
+        )?;
+        let mut c = Pixmap::new(size.0, size.1)?;
+        c.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(levels).for_each(|(px, v)| *px = [v; 4]);
+        Some(c)
+    });
+    let mut cover = drawn.or_else(|| coverage(band, rule))?;
     if let Some((path, rule, inside)) = cut {
         crate::fx::mask_by(&mut cover, &coverage(path, rule)?, !inside);
     }

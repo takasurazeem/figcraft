@@ -672,7 +672,7 @@ fn names(f: &skrifa::FontRef) -> (Option<String>, Option<String>) {
 /// Segoe UI Symbol (Windows) and the Noto symbol and math fonts (Linux), for signs such as ⌖ and ⤒
 /// that no text face has. Last is SF Pro (installed, else the macOS system font it names): Apple's
 /// symbols are private-use characters (U+100000 on) that a face such as SF Compact may lack (#3567).
-const FALLBACK_FAMILIES: [&str; 43] = [
+const FALLBACK_FAMILIES: [&str; 44] = [
     "Inter",
     "Helvetica Neue",
     "Arial",
@@ -709,6 +709,7 @@ const FALLBACK_FAMILIES: [&str; 43] = [
     "Noto Sans Kannada",
     "Noto Sans Malayalam",
     "Noto Sans Georgian",
+    "Lucida Grande",
     "Apple Symbols",
     "Segoe UI Symbol",
     "Noto Sans Symbols",

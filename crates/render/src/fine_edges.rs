@@ -6,6 +6,7 @@
 //! sixteenth, and draw curves as the system does ([`crate::system_curves`]).
 
 use crate::system_curves::{BEND, chords};
+use crate::system_path::{Exact, Image, Rows};
 use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 /// How many times finer than tiny-skia's own quarters outlines that may overlap are drawn, each way,
@@ -22,13 +23,33 @@ const MAX_PIXELS: f32 = 2048.0 * 2048.0;
 /// Fills `path` as [`Pixmap::fill_path`] does; `system`: with curves as the straight pieces of
 /// [`chords`], and finer edges where it is small enough. Which paths are goes by the path alone, so a
 /// band or patch of a render draws them as the whole does.
-pub(crate) fn fill(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule: FillRule, xf: Transform, system: bool) {
-    if !system {
-        return pix.fill_path(path, paint, rule, xf, None);
-    }
-    let pieces = chords(path, xf, BEND);
-    let path = pieces.as_ref().unwrap_or(path);
-    if fill_finer(pix, path, paint, Some(rule), xf).is_none() {
+pub(crate) fn fill<'a>(pix: &mut Pixmap, path: impl Into<Exact<'a>>, paint: &Paint, rule: FillRule, xf: Transform, system: bool) {
+    let own = path.into();
+    let rows = Rows::Up(own.on.unwrap_or_else(|| Image::of(pix, None)));
+    fill_by(pix, own, paint, rule, xf, system.then_some(rows));
+}
+
+/// [`fill`] on a page the system draws, what the path covers first cut by `clip` (given it, and where its
+/// top-left lies). False, with nothing drawn, for a path that keeps tiny-skia's edges.
+pub(crate) fn fill_within(pix: &mut Pixmap, own: Exact, paint: &Paint, rule: FillRule, xf: Transform, clip: impl Fn(&mut Mask, (i32, i32))) -> bool {
+    let rows = Rows::Up(own.on.unwrap_or_else(|| Image::of(pix, None)));
+    let pieces = chords(own.path, xf, BEND);
+    let paths = (own, pieces.as_ref().unwrap_or(own.path));
+    fill_finer(pix, paths, paint, Some((rule, rows)), xf, clip).is_some()
+}
+
+/// [`fill`] as what casts a shadow is drawn ([`Rows::Down`]).
+pub(crate) fn cast<'a>(pix: &mut Pixmap, path: impl Into<Exact<'a>>, paint: &Paint, rule: FillRule, xf: Transform, system: bool) {
+    fill_by(pix, path.into(), paint, rule, xf, system.then_some(Rows::Down));
+}
+
+fn fill_by(pix: &mut Pixmap, own: Exact, paint: &Paint, rule: FillRule, xf: Transform, system: Option<Rows>) {
+    let Some(rows) = system else {
+        return pix.fill_path(own.path, paint, rule, xf, None);
+    };
+    let pieces = chords(own.path, xf, BEND);
+    let path = pieces.as_ref().unwrap_or(own.path);
+    if fill_finer(pix, (own, path), paint, Some((rule, rows)), xf, |_, _| ()).is_none() {
         pix.fill_path(path, paint, rule, xf, None);
     }
 }
@@ -38,20 +59,20 @@ pub(crate) fn fill(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule
 pub(crate) fn fill_letter(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, xf: Transform) {
     let pieces = chords(path, xf, BEND);
     let path = pieces.as_ref().unwrap_or(path);
-    if fill_finer(pix, path, paint, None, xf).is_none() {
+    if fill_finer(pix, (path.into(), path), paint, None, xf, |_, _| ()).is_none() {
         pix.fill_path(path, paint, FillRule::Winding, xf, None);
     }
 }
 
 /// Fills the empty `mask` with `path`'s coverage, its edges as [`fill`] draws them.
-pub(crate) fn clip(mask: &mut Mask, path: &tiny_skia::Path, rule: FillRule, xf: Transform, system: bool) {
+pub(crate) fn clip(mask: &mut Mask, own: Exact, rule: FillRule, xf: Transform, system: bool) {
     if !system {
-        return mask.fill_path(path, rule, true, xf);
+        return mask.fill_path(own.path, rule, true, xf);
     }
-    let pieces = chords(path, xf, BEND);
-    let path = pieces.as_ref().unwrap_or(path);
+    let pieces = chords(own.path, xf, BEND);
+    let path = pieces.as_ref().unwrap_or(own.path);
     let size = (mask.width() as i32, mask.height() as i32);
-    let drawn = finer(path, Some(rule), xf, size, |edges, (x, y)| {
+    let drawn = finer((own, path), Some((rule, Rows::Up(own.on.unwrap_or(Image { at: (0, 0), size })))), xf, size, |edges, (x, y)| {
         let (w, into) = (mask.width() as usize, mask.data_mut());
         for (row, y) in edges.data().chunks_exact(edges.width() as usize).zip(y..) {
             for (v, x) in row.iter().zip(x..) {
@@ -71,8 +92,15 @@ pub(crate) fn clip(mask: &mut Mask, path: &tiny_skia::Path, rule: FillRule, xf: 
 }
 
 /// [`fill`] with finer edges, or `None` (nothing drawn) for a path that keeps tiny-skia's. Without a
-/// `rule`, overlaps add up ([`fill_letter`]).
-fn fill_finer(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule: Option<FillRule>, xf: Transform) -> Option<()> {
+/// `rule`, overlaps add up ([`fill_letter`]). `clip` cuts what it covers first.
+fn fill_finer(
+    pix: &mut Pixmap,
+    path: (Exact, &tiny_skia::Path),
+    paint: &Paint,
+    rule: Option<(FillRule, Rows)>,
+    xf: Transform,
+    clip: impl Fn(&mut Mask, (i32, i32)),
+) -> Option<()> {
     use tiny_skia::BlendMode as B;
     // The paint alone, already cut to the edges, gives the same by these: what they give goes from
     // the backdrop to the blend in step with the paint's coverage. Clearing is taking it out.
@@ -101,7 +129,10 @@ fn fill_finer(pix: &mut Pixmap, path: &tiny_skia::Path, paint: &Paint, rule: Opt
         return None;
     }
     let size = (pix.width() as i32, pix.height() as i32);
-    finer(path, rule, xf, size, |edges, at| paint_through(pix, &edges, at, paint, onto, xf))
+    finer(path, rule, xf, size, |mut edges, at| {
+        clip(&mut edges, at);
+        paint_through(pix, &edges, at, paint, onto, xf)
+    })
 }
 
 /// Fills what `edges` cover, its top-left at `at`, with `paint`, `onto` what is there; the paint is
@@ -133,10 +164,10 @@ fn paint_through(pix: &mut Pixmap, edges: &Mask, at: (i32, i32), paint: &Paint, 
 
 /// Gives `draw` the finer coverage of `path` round where it lies on a `size` image, and where that
 /// is: a band of rows at a time, none that lie off the image. `None` for a path that keeps
-/// tiny-skia's edges, with nothing drawn.
+/// tiny-skia's edges, with nothing drawn. `own`: the path before its curves became straight pieces.
 fn finer(
-    path: &tiny_skia::Path,
-    rule: Option<FillRule>,
+    (own, path): (Exact, &tiny_skia::Path),
+    rule: Option<(FillRule, Rows)>,
     xf: Transform,
     size: (i32, i32),
     mut draw: impl FnMut(Mask, (i32, i32)) -> Option<()>,
@@ -168,6 +199,19 @@ fn finer(
     if x >= size.0 || x + w as i32 <= 0 {
         return Some(());
     }
+    if let Some((rule, rows)) = rule {
+        // In one piece, cut where the image ends: the way the system adds a pixel's cover up goes by that too.
+        let ends = if let Rows::Up(on) = rows { on } else { Image { at: (0, 0), size } };
+        let (l, t) = (x.max(-ends.at.0), y.max(-ends.at.1));
+        let (r, b) = ((x + w as i32).min(ends.size.0 - ends.at.0), (y + h as i32).min(ends.size.1 - ends.at.1));
+        if r <= l || b <= t {
+            return Some(());
+        }
+        let (w, h) = ((r - l) as u32, (b - t) as u32);
+        if let Some(cover) = crate::system_path::cover(own, rule, xf, rows, (l, t), (w, h)) {
+            return draw(Mask::from_vec(cover, tiny_skia::IntSize::from_wh(w, h)?)?, (l, t));
+        }
+    }
     let lines = crate::area::Lines::new(path, xf);
     let plain = is_box(path, xf);
     let rows = ((BAND_PIXELS / w as f32) as u32).max(1);
@@ -182,7 +226,7 @@ fn finer(
             *o = if plain { crate::area::box_level(*c) } else { crate::area::level(*c) };
         }
         // Outlines that overlap, or cross themselves, cover a pixel no more than once, and a hole in one is a hole.
-        if let Some(rule) = rule
+        if let Some((rule, _)) = rule
             && (lines.outlines > 1 || lines.crossed || cover.iter().any(|c| c.abs() > 1.0 + 1e-6))
         {
             let mut fine = Mask::new(w * FINER, h * FINER)?;

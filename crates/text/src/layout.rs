@@ -656,9 +656,17 @@ fn shape_text(text: &TextData) -> ShapedText {
                 order
             });
         }
+        let signs = text.system_text.then(|| span_fallbacks.iter().find(|f| f.family == SIGNS_FAMILY)).flatten();
         // The face for the grapheme cluster starting at `i` (clipped to the span).
         let face_at = |i: usize| {
             let to = (i + 1..*end).find(|&j| cluster_start.get(j).copied().unwrap_or(true)).unwrap_or(*end);
+            if let (Some(signs), Some([c])) = (signs, chars.get(i..to))
+                && SIGNS.contains(c)
+                && !primary.has_char(*c)
+                && signs.has_char(*c)
+            {
+                return signs.clone();
+            }
             let order = first_face.get(i - start).copied().flatten().and_then(|k| orders.get(&k)).map_or(span_fallbacks, Vec::as_slice);
             cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, order)
         };
@@ -709,6 +717,11 @@ fn shape_text(text: &TextData) -> ShapedText {
     let word_breaks = crate::breaks::word_breaks(&chars);
     ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in }
 }
+
+/// Arrows, keys, shapes and the like, which macOS takes from [`SIGNS_FAMILY`] where a text's own font has none,
+/// whatever other font has them (59 of the 63 it has that Roboto lacks).
+const SIGNS: std::ops::RangeInclusive<char> = '\u{2190}'..='\u{27BF}';
+const SIGNS_FAMILY: &str = "Lucida Grande";
 
 /// The glyph a soft hyphen shows at the end of a line in `face`.
 fn hyphen_gid(face: &Face) -> Option<u32> {

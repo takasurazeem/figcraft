@@ -250,7 +250,7 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 let at = Affine::translate((f64::from(pad), f64::from(pad))) * xf;
                 match seen.filter(|_| !blur.is_progressive()) {
                     Some(_) => fx::system_blur(&mut b, blur.sanitized().radius / 2.0 * scale, corner(shape, xf), pad),
-                    None => crate::blur::apply(&mut b, blur, (n.width, n.height), at, scale),
+                    None => crate::blur::apply(&mut b, blur, (n.width, n.height), at, scale, false),
                 }
                 fx::saturate(&mut b, blur.sanitized().saturation as f32, fx::REC_709);
                 let mut l = Pixmap::new(w, h)?;

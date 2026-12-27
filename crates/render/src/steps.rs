@@ -42,6 +42,27 @@ impl<'a> Cut<'a> {
         Self { at: (x + at.0, y + at.1), edge, above }
     }
 
+    /// What `edges` cover, whose top-left lies at `at` on the surface over `under`, cut by the clip: for a step
+    /// that is drawn by its cover alone.
+    pub fn through(&self, edges: &mut Mask, at: (i32, i32), under: Option<&Under>) {
+        let (ox, oy) = origin(under);
+        let (w, h) = (i64::from(edges.width()), i64::from(edges.height()));
+        for cut in std::iter::successors(Some(self), |c| c.above) {
+            let (dx, dy) = (cut.at.0 - ox - at.0, cut.at.1 - oy - at.1);
+            for (x, y, k) in &cut.edge {
+                let (x, y) = (i64::from(x + dx), i64::from(y + dy));
+                if x >= 0
+                    && y >= 0
+                    && x < w
+                    && y < h
+                    && let Some(v) = edges.data_mut().get_mut((y * w + x) as usize)
+                {
+                    *v = ((u32::from(*v) * u32::from(*k) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
     /// `draw` on `pix`, the surface over `under`, as one step inside the clip.
     pub fn step(&self, pix: &mut Pixmap, under: Option<&Under>, draw: impl FnOnce(&mut Pixmap)) {
         let (ox, oy) = origin(under);

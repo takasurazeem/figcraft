@@ -20,6 +20,7 @@ use tiny_skia::{FillRule, Pixmap, PixmapPaint, Transform};
 
 use crate::draw::{fill_to_stroke_middle, hash_path, node_outline, stroke_area, stroke_rule, ts_path, ts_transform};
 use crate::fx;
+use crate::system_path::Exact;
 
 /// The largest spread drawn, in device pixels.
 const MAX_SPREAD_PX: f64 = 1e6;
@@ -183,20 +184,32 @@ fn white(blend: tiny_skia::BlendMode) -> tiny_skia::Paint<'static> {
 /// `system`: as the system's graphics draw it ([`Document::system_drawing`]), a rounded box as one
 /// larger or smaller one and curves as straight pieces.
 pub fn spread_alpha(outlines: &[Outline], spread: f64, xf: Affine, w: u32, h: u32, system: bool) -> Option<Pixmap> {
+    spread_by(outlines, spread, xf, (w, h), system, |p, e, paint, rule, t, s| crate::fine_edges::fill(p, e, paint, rule, t, s))
+}
+
+/// [`spread_alpha`] of what casts a shadow, as the system draws that ([`crate::fine_edges::cast`]).
+fn cast_alpha(outlines: &[Outline], spread: f64, xf: Affine, w: u32, h: u32, system: bool) -> Option<Pixmap> {
+    spread_by(outlines, spread, xf, (w, h), system, |p, e, paint, rule, t, s| crate::fine_edges::cast(p, e, paint, rule, t, s))
+}
+
+type Fill = fn(&mut Pixmap, crate::system_path::Exact, &tiny_skia::Paint, FillRule, Transform, bool);
+
+fn spread_by(outlines: &[Outline], spread: f64, xf: Affine, (w, h): (u32, u32), system: bool, draw: Fill) -> Option<Pixmap> {
     let mut p = Pixmap::new(w, h)?;
     let t = ts_transform(xf);
     let fill = white(tiny_skia::BlendMode::SourceOver);
     if system
         && spread != 0.0
         && let [(path, rule)] = outlines
-        && let Some(tp) = crate::system_curves::grown(path, spread, true).as_ref().and_then(ts_path)
+        && let Some(grown) = crate::system_curves::beside_line(path, spread, true)
+        && let Some(tp) = ts_path(&grown)
     {
-        crate::fine_edges::fill(&mut p, &tp, &fill, *rule, t, true);
+        draw(&mut p, Exact::new(&tp, &grown, xf), &fill, *rule, t, true);
         return Some(p);
     }
     for (path, rule) in outlines {
         if let Some(tp) = ts_path(path) {
-            crate::fine_edges::fill(&mut p, &tp, &fill, *rule, t, system);
+            draw(&mut p, Exact::new(&tp, path, xf), &fill, *rule, t, system);
         }
     }
     // Past a million pixels every spread looks the same, and the rasteriser needs sane coordinates.
@@ -211,7 +224,7 @@ pub fn spread_alpha(outlines: &[Outline], spread: f64, xf: Affine, w: u32, h: u3
     let paint = white(if spread > 0.0 { tiny_skia::BlendMode::SourceOver } else { tiny_skia::BlendMode::Clear });
     for (path, rule) in outlines {
         if let Some(b) = band(path, *rule, half, spread < 0.0, res) {
-            crate::fine_edges::fill(&mut p, &b, &paint, FillRule::Winding, t, system);
+            draw(&mut p, Exact::from(&*b), &paint, FillRule::Winding, t, system);
         }
     }
     Some(p)
@@ -323,7 +336,7 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     let spread = if s.spread.is_finite() { s.spread } else { 0.0 };
     let solid = c.solid.as_deref().filter(|_| s.from_outline);
     let mut sh = match solid.or_else(|| c.silhouette.as_deref().filter(|_| spread != 0.0)) {
-        Some(sil) if dx.is_finite() && dy.is_finite() => spread_alpha(sil, spread, Affine::translate((dx, dy)) * c.xf, w, h, c.system)?,
+        Some(sil) if dx.is_finite() && dy.is_finite() => cast_alpha(sil, spread, Affine::translate((dx, dy)) * c.xf, w, h, c.system)?,
         _ => {
             let mut base = c.layer.clone();
             fx::morph(&mut base, whole_px(spread * c.scale));
@@ -369,7 +382,7 @@ pub(crate) fn inner_shadow_uncut(shape: &Outline, w: u32, h: u32, xf: Affine, sc
     let reach = s.radius.abs() / 2.0 * scale * 3.0 + spread.abs() * scale * SPREAD_MITER_LIMIT + dx.abs().max(dy.abs());
     let pad = if reach.is_finite() { reach.ceil().clamp(0.0, 2048.0) as u32 + 2 } else { 2 };
     let at = Affine::translate((f64::from(pad) + dx, f64::from(pad) + dy)) * xf;
-    let big = spread_alpha(std::slice::from_ref(shape), -spread, at, w + pad * 2, h + pad * 2, system)?;
+    let big = cast_alpha(std::slice::from_ref(shape), -spread, at, w + pad * 2, h + pad * 2, system)?;
     // The system casts it from a frame round the shape, no wider than the shadow needs at the
     // shape's edge: its blur falls a little short there.
     let frame = system.then(|| {
@@ -608,7 +621,7 @@ pub fn outline_drop_shadow(
     let (j0, lh) =
         span(((f64::from(y0) - reach - ay) / k).floor() - 1.0, ((f64::from(y0) + f64::from(h) + reach - ay) / k).ceil() + 1.0, MAX_SIDE + BLUR_ROOM)?;
     let small = Affine::new([c[0] / k, c[1] / k, c[2] / k, c[3] / k, (c[4] - ax) / k - f64::from(i0), (c[5] - ay) / k - f64::from(j0)]);
-    let mut low = spread_alpha(outlines, spread, small, lw, lh, system)?;
+    let mut low = cast_alpha(outlines, spread, small, lw, lh, system)?;
     let radius = (s.radius * scale).min(2.0 * fx::MAX_SIGMA);
     if system && smaller > 1 {
         fx::part_box_blur(&mut low, fx::shadow_box(radius) / k);

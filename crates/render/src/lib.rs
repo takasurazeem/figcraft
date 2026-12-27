@@ -32,6 +32,7 @@ mod shading;
 pub mod shadow;
 mod steps;
 mod system_curves;
+mod system_path;
 mod system_picture;
 mod tones;
 
@@ -354,6 +355,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
     let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
         cut: None,
+        fade: None,
         doc,
         scale: view.scale,
         outline_mode: opts.outline_mode,
@@ -411,6 +413,7 @@ fn nodes_into(
     let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
         cut: None,
+        fade: None,
         doc,
         scale: view.scale,
         outline_mode: false,
@@ -950,6 +953,8 @@ mod system_blur_tests;
 mod system_clip_tests;
 #[cfg(test)]
 mod system_edge_tests;
+#[cfg(test)]
+mod system_layer_tests;
 #[cfg(test)]
 mod system_shadow_tests;
 #[cfg(test)]

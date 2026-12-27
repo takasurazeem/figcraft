@@ -52,7 +52,7 @@ fn swapped(now: &Value, was: &Value, len: &str, (shared, symbols): (&Shared, &Sy
         if let Some(layers) = copy.get_mut("layers").and_then(Value::as_array_mut) {
             super::symbols::apply(layers, &overrides, &super::symbols::nested(&overrides), shared, symbols, 0, budget);
         }
-        settle(&mut copy, to, (shared, symbols), None, budget, depth + 1);
+        settle(&mut copy, to, (shared, symbols), Texts::Measured, budget, depth + 1);
         length(&copy, len) - length(to, len)
     };
     natural(now) - natural(was)
@@ -62,8 +62,8 @@ fn swapped(now: &Value, was: &Value, len: &str, (shared, symbols): (&Shared, &Sy
 /// swapped an instance for one of a symbol of another size, `was` being `l` before the overrides:
 /// along a smart layout the instance takes the new symbol's size, what comes after it moves by the
 /// change and what reaches past it on both sides grows; one an override hides goes with the gap
-/// after it. `l` grows with them. `text`: the one text another string changed, and by how much.
-fn settle(l: &mut Value, was: &Value, file: (&Shared, &Symbols), text: Option<(&str, f64)>, budget: &mut u64, depth: usize) {
+/// after it. `l` grows with them. `text`: how much longer the texts with another string are.
+fn settle(l: &mut Value, was: &Value, file: (&Shared, &Symbols), text: Texts, budget: &mut u64, depth: usize) {
     if depth > 64 {
         return;
     }
@@ -88,8 +88,14 @@ fn settle(l: &mut Value, was: &Value, file: (&Shared, &Symbols), text: Option<(&
             }
             Some("group") => settle(k, was, file, text, budget, depth + 1),
             Some("text") => {
-                if let (Some(((_, len), _)), Some((id, change))) = (along, text)
-                    && str_field(k, "do_objectID") == Some(id)
+                let change = |len: &str| match text {
+                    Texts::Kept => None,
+                    Texts::Known(id, change) => (str_field(k, "do_objectID") == Some(id)).then_some(change),
+                    Texts::Measured if len == "width" && string(k) != string(was) => Some(width(k, file.1)? - length(k, len)),
+                    Texts::Measured => None,
+                };
+                if let Some(((_, len), _)) = along
+                    && let Some(change) = change(len)
                 {
                     k["frame"][len] = json!((length(k, len) + change).max(0.0));
                 }
@@ -153,12 +159,44 @@ fn shown(l: &Value) -> bool {
     l.get("isVisible").and_then(Value::as_bool) != Some(false)
 }
 
+fn string(l: &Value) -> Option<&str> {
+    l.get("attributedString").and_then(|a| str_field(a, "string"))
+}
+
+/// How long the texts are whose string an override changed.
+#[derive(Clone, Copy)]
+enum Texts<'a> {
+    /// As before.
+    Kept,
+    /// The one with this id, longer by this much; others as before.
+    Known(&'a str, f64),
+    /// As measured (see [`super::TextWidth`]), those that are as wide as their letters.
+    Measured,
+}
+
+/// The width of text layer `l` in one style, measured, when it is as wide as its letters.
+fn width(l: &Value, symbols: &Symbols) -> Option<f64> {
+    let int = |k: &str| l.get(k).and_then(Value::as_i64);
+    let fits = match (int("textBehaviour"), int("horizontalSizing")) {
+        (Some(b), _) => b == 0,
+        (None, sizing) => sizing.is_none_or(|s| s == 1),
+    };
+    let [run] = l.get("attributedString")?.get("attributes")?.as_array()?.as_slice() else { return None };
+    let a = run.get("attributes")?;
+    if !fits || a.get("MSAttributedStringTextTransformAttribute").and_then(Value::as_i64).unwrap_or(0) != 0 {
+        return None;
+    }
+    let font = a.get("MSAttributedStringFontAttribute")?.get("attributes")?;
+    let kerning = a.get("kerning").and_then(Value::as_f64).unwrap_or(0.0);
+    let w = symbols.widths.as_ref()?(string(l)?, str_field(font, "name")?, font.get("size")?.as_f64()?, kerning)?;
+    (w.is_finite() && w >= 0.0).then_some(w)
+}
+
 /// The texts of `l` whose string isn't the one they had in `was`, up to two.
 fn retyped<'a>(l: &'a Value, was: &Value, out: &mut Vec<&'a str>, depth: usize) {
     let kids = |l: &'a Value| l.get("layers").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let before = was.get("layers").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     for (k, was) in kids(l).iter().zip(before) {
-        let string = |l: &Value| l.get("attributedString").and_then(|a| str_field(a, "string")).map(str::to_string);
         if out.len() > 1 || depth > 64 {
             return;
         }
@@ -171,16 +209,16 @@ fn retyped<'a>(l: &'a Value, was: &Value, out: &mut Vec<&'a str>, depth: usize) 
 }
 
 /// [`settle`] the copy `l` of symbol master `was` for an instance `to` long along its smart layout,
-/// at the master's scale. A text's new length isn't known here, but where only one has a new
-/// string, it is what the instance's length leaves for it.
+/// at the master's scale. Where only one text has a new string, it is as long as the instance's length leaves
+/// for it; others are measured.
 pub(super) fn lay_out(l: &mut Value, was: &Value, to: (f64, f64), file: (&Shared, &Symbols), budget: &mut u64) {
-    let Some(((_, len), _)) = layout(was) else { return settle(l, was, file, None, budget, 0) };
+    let Some(((_, len), _)) = layout(was) else { return settle(l, was, file, Texts::Measured, budget, 0) };
     let mut texts = Vec::new();
     retyped(l, was, &mut texts, 0);
-    let [text] = texts[..] else { return settle(l, was, file, None, budget, 0) };
+    let [text] = texts[..] else { return settle(l, was, file, Texts::Measured, budget, 0) };
     let text = text.to_string();
     let mut without = l.clone();
-    settle(&mut without, was, file, None, budget, 0);
+    settle(&mut without, was, file, Texts::Kept, budget, 0);
     let left = if len == "width" { to.0 } else { to.1 } - length(&without, len);
-    settle(l, was, file, Some((&text, left)), budget, 0);
+    settle(l, was, file, Texts::Known(&text, left), budget, 0);
 }

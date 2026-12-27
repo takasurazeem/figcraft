@@ -12,6 +12,11 @@ const MAX_ALL: u64 = 256 << 20;
 /// `options` of a reference: the font may be embedded, and is.
 const EMBEDDED: i64 = 3;
 
+/// Whether font reference `r` says that its font may be in the file, and is.
+pub(super) fn may_embed(r: &Value) -> bool {
+    r.get("options").and_then(Value::as_i64).is_some_and(|o| o & EMBEDDED == EMBEDDED)
+}
+
 /// The font files in `bytes`, a `.sketch` file, whose references say that they may be there and are.
 /// Empty for a file without any, or one that can't be read.
 pub fn embedded_fonts(bytes: &[u8]) -> Vec<Vec<u8>> {
@@ -31,7 +36,7 @@ pub fn embedded_fonts(bytes: &[u8]) -> Vec<Vec<u8>> {
     };
     let refs = document.get("fontReferences").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     refs.iter()
-        .filter(|r| r.get("options").and_then(Value::as_i64).is_some_and(|o| o & EMBEDDED == EMBEDDED))
+        .filter(|r| may_embed(r))
         .filter_map(|r| r.get("fontData")?.get("_ref")?.as_str())
         .filter(|name| {
             name.strip_prefix("fonts/")

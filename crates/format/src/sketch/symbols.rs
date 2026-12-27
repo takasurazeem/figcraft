@@ -34,6 +34,8 @@ pub(crate) struct Symbols {
     /// libraries' names.
     pub foreign: Vec<Value>,
     pub libraries: Vec<String>,
+    /// Measures the texts an override changed.
+    pub widths: Option<super::TextWidth>,
 }
 
 impl Symbols {

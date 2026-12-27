@@ -289,6 +289,19 @@ fn the_system_spreads_a_box_or_circle_as_one_larger_or_smaller_one() {
             .chain([figcraft_geom::kurbo::PathEl::ClosePath])
             .collect(),
     );
-    assert!(crate::system_curves::grown(&star, 2.0, true).is_none());
-    assert!(crate::system_curves::grown(&rounded(0.0), -7.0, true).is_none());
+    assert!(crate::system_curves::beside_line(&star, 2.0, true).is_none());
+    assert!(crate::system_curves::beside_line(&rounded(0.0), -7.0, true).is_none());
+}
+
+/// Beside a corner that eases into its sides, a line's edge has the handles the system gives it, not the corner's
+/// own made longer (as the public framework outlines a line 1 wide round such a box).
+#[test]
+fn a_line_round_an_eased_corner_has_the_systems_edge() {
+    use figcraft_geom::kurbo::PathEl;
+    let outer = figcraft_geom::rounded_rect_by_side(64.0, 58.0, [14.0; 4], 0.6);
+    let inner = crate::system_curves::beside_line(&outer, -0.5, true).unwrap();
+    let first =
+        inner.elements().iter().find_map(|e| if let PathEl::CurveTo(a, b, p) = e { Some([a.x, a.y, b.x, b.y, p.x, p.y]) } else { None }).unwrap();
+    let system = [51.30039, 0.5, 53.61168, 0.68884, 56.12887, 1.97141];
+    assert!(first.iter().zip(system).all(|(a, b)| (a - b).abs() < 1e-5), "{first:?}");
 }

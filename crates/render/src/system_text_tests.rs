@@ -307,3 +307,19 @@ fn text_without_plain_letters_counts_with_its_box() {
         );
     }
 }
+
+/// Under an opaque fill a text's others don't show, at the edges of its letters neither.
+#[test]
+fn a_text_with_two_opaque_fills_is_as_heavy_as_with_one() {
+    let drawn = |fills: usize| {
+        let (mut d, page, _) = scene(40.0, 20.0, |n, t| {
+            t.system_text = true;
+            n.fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK); fills];
+        });
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        render_view(&d, page, &VIEW, &Options::default()).unwrap()
+    };
+    assert!(drawn(1).data() == drawn(2).data());
+}

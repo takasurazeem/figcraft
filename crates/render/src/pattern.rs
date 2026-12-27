@@ -65,6 +65,7 @@ pub fn cell_pixmap(
     let bounds = Bounds::default();
     let ctx = Ctx {
         cut: None,
+        fade: None,
         doc,
         scale: kx.max(ky) * cell.scale,
         outline_mode: false,

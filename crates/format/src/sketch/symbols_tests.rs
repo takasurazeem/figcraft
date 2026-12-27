@@ -820,3 +820,35 @@ fn deep_layers_are_all_counted() {
     }
     assert!(super::tree::layers_in(&deep, 0) >= super::tree::PAST_LAYERS && super::symbols::weight(&deep, 0) >= super::tree::PAST_WORK);
 }
+
+/// A group with a smart layout makes room for a text that an override changed, as wide as measured, before
+/// the instance is laid out at its size: at twice the symbol's, the group's middle is twice as far.
+#[test]
+fn a_smart_group_makes_room_for_a_text_before_it_is_resized() {
+    let mut label = text("Input", 0.0, 0.0, 30.0, 20.0, "In", &[(0, 2, "Helvetica", 14.0, BLACK)]);
+    label["textBehaviour"] = json!(0);
+    let content = smart(group("Content", 10.0, 0.0, 41.0, 20.0, vec![rect("Cursor", 40.0, 2.0, 1.0, 16.0), label]), 0);
+    let fixed_width = |mut l: Value| {
+        l["resizingConstraint"] = json!(61);
+        l
+    };
+    let m = master("M", "S", "Field", 100.0, 20.0, vec![fixed_width(content)]);
+    let z = sketch_zip(
+        "2026.3.1",
+        196,
+        document(&["P", "S"]),
+        &[
+            page("P", "Page", vec![instance("I", "S", 0.0, 0.0, 200.0, 20.0, &[("Input_stringValue", json!("Longer"))])]),
+            page("S", "Symbols", vec![m]),
+        ],
+        &[],
+    );
+    let widths: crate::sketch::TextWidth = Box::new(|s, _, _, _| Some(s.len() as f64 * 10.0));
+    let (doc, _) = crate::sketch::import_measured(&z, "f", None, Some(widths)).unwrap();
+    let (i, _) = instance_of(&doc, "I");
+    let (group, input, cursor) = (inside(&doc, i, "Content"), inside(&doc, i, "Input"), inside(&doc, i, "Cursor"));
+    // 60 wide instead of 30, the group 71; its middle at 10 + 35.5, twice that in the instance.
+    assert_eq!((input.width, group.width), (60.0, 71.0));
+    assert!((group.transform.translation().x - (91.0 - 35.5)).abs() < 1e-6, "{:?}", group.transform);
+    assert_eq!(cursor.transform.translation().x, 70.0);
+}

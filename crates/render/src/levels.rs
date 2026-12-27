@@ -38,13 +38,14 @@ pub(crate) fn onto(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32,
     if !draws(mode) {
         return false;
     }
-    let opacity = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
+    // A whole level too.
+    let opacity = if opacity.is_finite() { (f64::from(opacity.clamp(0.0, 1.0)) * 255.0 + 0.5) as u32 } else { 0 };
     crate::fx::overlap_rows(dst, at, src, |to, from, _, _| {
         for (d, s) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
             if s[3] == 0 {
                 continue;
             }
-            let s = if opacity < 1.0 { s.map(|v| (f32::from(v) * opacity).round() as u8) } else { *s };
+            let s = if opacity < 255 { s.map(|v| share(u32::from(v) * opacity) as u8) } else { *s };
             *d = blended(*d, s, mode);
         }
     });
@@ -56,6 +57,15 @@ fn premultiplied(color: Color) -> [u8; 4] {
     // A hair more: a half is a half however it was worked out.
     let level = |v: f32| (f64::from(v) * f64::from(color.alpha()) * 255.0 + 0.5 + 1e-4).min(255.0) as u8;
     [level(color.red()), level(color.green()), level(color.blue()), (f64::from(color.alpha()) * 255.0 + 0.5 + 1e-4).min(255.0) as u8]
+}
+
+/// The share the premultiplied pixel `s` has of each part of a pixel, in 255ths.
+pub(crate) fn shares(s: [u8; 4]) -> [[u8; 4]; 256] {
+    let mut cover = 0u32..;
+    [(); 256].map(|()| {
+        let c = cover.next().unwrap_or(255);
+        s.map(|v| share(u32::from(v) * c) as u8)
+    })
 }
 
 /// Fills what `edges` cover, its top-left at `at`, with `color`; false as for [`onto`].

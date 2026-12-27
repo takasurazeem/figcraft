@@ -118,8 +118,14 @@ pub(crate) fn spend_on_tint(cx: &mut Cx, l: &Value) -> bool {
 }
 
 /// Map the pages of `archive` to a REST file JSON named `name`.
-pub(crate) fn to_rest(archive: &Archive, name: &str, max_nodes: usize, fonts: Option<super::FontLookup>) -> Map {
-    let symbols = super::symbols::Symbols::read(&archive.document, &archive.pages);
+pub(crate) fn to_rest(
+    archive: &Archive,
+    name: &str,
+    max_nodes: usize,
+    (fonts, widths): (Option<super::FontLookup>, Option<super::TextWidth>),
+) -> Map {
+    let mut symbols = super::symbols::Symbols::read(&archive.document, &archive.pages);
+    symbols.widths = widths;
     let shared = super::shared::Shared::read(&archive.document);
     let mut cx = Cx {
         symbols,

@@ -449,3 +449,17 @@ fn a_trimmed_line_is_centred_once() {
     let wanted = (600.0 + f.cap_height * 200.0 / f.upem) / 2.0;
     assert!((dy + l.lines[0].baseline - wanted).abs() <= 1.0, "{} for {wanted}", dy + l.lines[0].baseline);
 }
+
+/// Signs that an imported text's font lacks come from the font macOS takes them from, where it is installed.
+#[test]
+fn signs_of_system_text_come_from_one_font() {
+    let Some(f) = face() else { return };
+    if db().write().unwrap().find("Lucida Grande", "Regular").is_none() || f.has_char('\u{21E7}') {
+        return;
+    }
+    let mut t = text("a\u{21E7}a", &f, 20.0);
+    t.system_text = true;
+    let l = layout(&t, None, None);
+    let families: Vec<&str> = l.glyphs.iter().map(|g| g.face.family.as_str()).collect();
+    assert_eq!(families, [f.family.as_str(), "Lucida Grande", f.family.as_str()]);
+}

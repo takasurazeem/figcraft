@@ -170,6 +170,7 @@ fn exports_never_use_lod() {
     let bounds = crate::draw::Bounds::default();
     let ctx = crate::draw::Ctx {
         cut: None,
+        fade: None,
         doc: &d,
         scale,
         outline_mode: false,

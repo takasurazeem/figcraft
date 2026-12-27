@@ -32,17 +32,18 @@ pub fn system_ink() -> bool {
 }
 
 /// How much of each pixel of a `width` × `height` image `glyphs` cover, placed by `xf` (layout to
-/// pixels), row by row, as the system draws them. `None` where it can't: another system, a font it
-/// can't read, or text that is turned, mirrored, stretched or on a path.
-pub fn glyph_cover(glyphs: &[&Glyph], xf: Affine, width: usize, height: usize) -> Option<Vec<u8>> {
+/// pixels), row by row, as the system draws them. The image is a part of one with `corner.0` more columns
+/// before it and `corner.1` more rows after it: how the system rounds goes by the place on that. `None` where
+/// it can't: another system, a font it can't read, or text that is flattened or on a path.
+pub fn glyph_cover(glyphs: &[&Glyph], xf: Affine, (width, height): (usize, usize), corner: (usize, usize)) -> Option<Vec<u8>> {
     if !system_ink() || width == 0 || height == 0 || glyphs.is_empty() {
         return None;
     }
     #[cfg(target_os = "macos")]
-    return mac::cover(glyphs, xf, width, height);
+    return mac::cover(glyphs, xf, (width, height), corner);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = xf;
+        let _ = (xf, corner);
         None
     }
 }
@@ -60,7 +61,7 @@ mod mac {
     use core_graphics::context::CGContext;
     use core_graphics::data_provider::CGDataProvider;
     use core_graphics::font::CGFont;
-    use core_graphics::geometry::CGPoint;
+    use core_graphics::geometry::{CGAffineTransform, CGPoint};
     use figcraft_geom::{Affine, Point};
 
     use crate::fontdb::{Coords, Face};
@@ -144,16 +145,21 @@ mod mac {
         Some(values)
     }
 
-    pub fn cover(glyphs: &[&Glyph], xf: Affine, width: usize, height: usize) -> Option<Vec<u8>> {
+    pub fn cover(glyphs: &[&Glyph], xf: Affine, size: (usize, usize), (skip, foot): (usize, usize)) -> Option<Vec<u8>> {
+        let xf = Affine::translate((skip as f64, 0.0)) * xf;
+        let (width, height) = (skip + size.0, foot + size.1);
         let [a, b, c, d, ..] = xf.as_coeffs();
-        if b != 0.0 || c != 0.0 || a <= 0.0 || (a - d).abs() >= 1e-9 * a {
+        if xf.determinant().abs() < 1e-9 || !xf.is_finite() {
             return None;
         }
+        // Text that is turned, mirrored or stretched is drawn upright at its own size, in a context that is.
+        let turned = b != 0.0 || c != 0.0 || a <= 0.0 || (a - d).abs() >= 1e-9 * a;
         // Runs of one font and size, in order.
         let mut runs: Vec<(CGFont, f64, Vec<u16>, Vec<CGPoint>)> = Vec::new();
         let mut last: Option<(u32, Coords, f64)> = None;
         for g in glyphs {
-            let (px, at) = (g.size * a, xf * Point::new(g.x, g.y));
+            let own = Point::new(g.x, g.y);
+            let (px, at) = if turned { (g.size, own) } else { (g.size * a, xf * own) };
             let gid = u16::try_from(g.gid).ok()?;
             if g.warp != Affine::IDENTITY || !(px.is_finite() && px > 0.0 && at.is_finite()) {
                 return None;
@@ -165,18 +171,23 @@ mod mac {
             }
             if let Some(run) = runs.last_mut() {
                 run.2.push(gid);
-                run.3.push(CGPoint::new(at.x, height as f64 - at.y));
+                run.3.push(CGPoint::new(at.x, if turned { -at.y } else { height as f64 - at.y }));
             }
         }
         let mut ctx = CGContext::create_bitmap_context(None, width, height, 8, width, &CGColorSpace::create_device_gray(), kCGImageAlphaNone);
         ctx.set_should_smooth_fonts(false);
         ctx.set_allows_font_smoothing(false);
         ctx.set_gray_fill_color(1.0, 1.0);
+        if turned {
+            let [a, b, c, d, x, y] = xf.as_coeffs();
+            ctx.concat_ctm(CGAffineTransform::new(a, -b, -c, d, x, height as f64 - y));
+        }
         for (font, px, ids, at) in &runs {
             core_text::font::new_from_CGFont(font, *px).draw_glyphs(ids, at, ctx.clone());
         }
         ctx.flush();
-        (ctx.data().len() == width * height).then(|| ctx.data().to_vec())
+        let levels = Some(ctx.data()).filter(|d| d.len() == width * height)?;
+        Some(levels.chunks_exact(width).take(size.1).flat_map(|row| row.iter().skip(skip).copied()).collect())
     }
 }
 
@@ -185,8 +196,7 @@ mod tests {
     use figcraft_doc::TextData;
     use figcraft_geom::Affine;
 
-    /// A letter covers pixels while the system draws, on the baseline and nowhere else; none when it is off or the text is
-    /// turned.
+    /// A letter covers pixels while the system draws, on the baseline and nowhere else; none when it is off.
     #[test]
     fn the_system_draws_letters_unless_it_is_off() {
         crate::scan_system_fonts();
@@ -196,12 +206,16 @@ mod tests {
         let l = crate::layout(&t, None, None);
         let glyphs: Vec<_> = l.glyphs.iter().collect();
         let Some(base) = l.lines.first().map(|l| l.baseline.round() as usize) else { return };
-        let cover = |xf| super::glyph_cover(&glyphs, xf, 60, 60);
+        let cover = |xf| super::glyph_cover(&glyphs, xf, (60, 60), (0, 0));
         super::set_system_ink(true);
         let Some(drawn) = cover(Affine::IDENTITY) else { return }; // A font the system can't open here.
         let row = |y: usize| drawn[y * 60..(y + 1) * 60].iter().map(|v| u32::from(*v)).sum::<u32>();
         assert!(row(base - 2) > 500 && row(base + 1) == 0, "{} over the baseline, {} under it", row(base - 2), row(base + 1));
-        assert!(cover(Affine::rotate(0.1)).is_none());
+        // Turned a quarter about the middle of the picture, it covers the same pixels turned.
+        let turned = cover(Affine::translate((60.0, 0.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2)).unwrap();
+        let off = |x: usize, y: usize| turned[x * 60 + 59 - y].abs_diff(drawn[y * 60 + x]);
+        let far = (0..3600).filter(|i| off(i % 60, i / 60) > 60).count();
+        assert!(far < 30, "{far} pixels");
         super::set_system_ink(false);
         assert!(cover(Affine::IDENTITY).is_none());
         super::set_system_ink(true);

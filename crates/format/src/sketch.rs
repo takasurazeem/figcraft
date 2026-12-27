@@ -62,23 +62,33 @@ pub use fonts::embedded_fonts;
 pub use craft_sketch::{MIN_SKETCH, NEWEST_TESTED_VERSION, TOO_OLD, is_sketch};
 const MAX_JSON_MEMBER: u64 = craft_sketch::MAX_JSON_MEMBER;
 
-pub use crate::sketch_api::{FontLookup, import, try_import, try_import_with_fonts};
+pub use crate::sketch_api::{FontLookup, TextWidth, import, try_import, try_import_measured, try_import_with_fonts};
 
 /// [`import`] with a font lookup (see [`try_import_with_fonts`]).
 pub fn import_with_fonts(bytes: &[u8], name: &str, fonts: Option<FontLookup>) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(bytes, name, MAX_JSON_MEMBER, crate::fig::layer_budget(bytes.len()), fonts)
+    import_parts(bytes, name, MAX_JSON_MEMBER, crate::fig::layer_budget(bytes.len()), (fonts, None))
+}
+
+/// [`import`] with a font lookup and a measure of texts (see [`try_import_measured`]).
+pub fn import_measured(
+    bytes: &[u8],
+    name: &str,
+    fonts: Option<FontLookup>,
+    widths: Option<TextWidth>,
+) -> Result<(Document, Vec<String>), FormatError> {
+    import_parts(bytes, name, MAX_JSON_MEMBER, crate::fig::layer_budget(bytes.len()), (fonts, widths))
 }
 
 /// [`import`] reading pages of at most `max_member` bytes of JSON each.
 #[cfg(test)]
 pub(crate) fn import_within(bytes: &[u8], name: &str, max_member: u64) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(bytes, name, max_member, crate::fig::layer_budget(bytes.len()), None)
+    import_parts(bytes, name, max_member, crate::fig::layer_budget(bytes.len()), (None, None))
 }
 
 /// [`import`] with at most `max_nodes` layers.
 #[cfg(test)]
 pub(crate) fn import_within_nodes(bytes: &[u8], name: &str, max_nodes: usize) -> Result<(Document, Vec<String>), FormatError> {
-    import_parts(bytes, name, MAX_JSON_MEMBER, max_nodes, None)
+    import_parts(bytes, name, MAX_JSON_MEMBER, max_nodes, (None, None))
 }
 
 fn import_parts(
@@ -86,7 +96,7 @@ fn import_parts(
     name: &str,
     max_member: u64,
     max_nodes: usize,
-    fonts: Option<FontLookup>,
+    fonts: (Option<FontLookup>, Option<TextWidth>),
 ) -> Result<(Document, Vec<String>), FormatError> {
     if bytes.starts_with(b"SQLite format 3\0") {
         return Err(FormatError::Io(TOO_OLD.into()));
@@ -103,9 +113,7 @@ fn import_parts(
     }
     let mut warnings = archive.warnings.clone();
     warnings.extend(map.warnings);
-    if let Some(note) = embedded_note(&archive.document) {
-        warnings.push(note);
-    }
+    warnings.extend(embedded_notes(&archive.document));
     let images = |r: &str| pdf_image::read(r, |name| archive.image(name));
     let (mut doc, more) = crate::rest::import_with_networks_plain(&map.json, &images, map.networks, max_nodes)?;
     if archive.document.get("colorSpace").and_then(Value::as_i64) == Some(2) {
@@ -120,23 +128,27 @@ fn import_parts(
     Ok((doc, warnings))
 }
 
-/// The note about fonts the file carries (Sketch 7x and newer can embed them, as `fontReferences`
-/// with `fontData`): FigCraft doesn't use fonts from inside documents, so their text shows in
-/// installed fonts. To do once `.figcraft` documents can carry fonts (loading them only for the
-/// session would lose them on the first save and reopen).
-fn embedded_note(document: &Value) -> Option<String> {
-    let refs = document.get("fontReferences").and_then(Value::as_array)?;
+/// The notes about fonts the file carries (Sketch 7x and newer can embed them, as `fontReferences`
+/// with `fontData`). Those that may be embedded are used while the app runs ([`embedded_fonts`]); a
+/// `.figcraft` document can't carry them, so a saved copy shows installed ones.
+fn embedded_notes(document: &Value) -> Vec<String> {
+    let refs = document.get("fontReferences").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     // A reference without font data only names a font the document uses.
-    let families: BTreeSet<String> = refs
-        .iter()
-        .filter(|r| r.get("fontData").is_some())
-        .filter_map(|r| r.get("fontFamilyName").and_then(Value::as_str))
-        .map(|f| f.chars().take(64).collect())
-        .take(20)
-        .collect();
-    if families.is_empty() {
-        return None;
-    }
-    let list: Vec<&str> = families.iter().map(String::as_str).collect();
-    Some(format!("the file has embedded fonts FigCraft doesn't use ({}); install them to see the text as designed", list.join(", ")))
+    let families = |used: bool| -> BTreeSet<String> {
+        refs.iter()
+            .filter(|r| r.get("fontData").is_some() && fonts::may_embed(r) == used)
+            .filter_map(|r| r.get("fontFamilyName").and_then(Value::as_str))
+            .map(|f| f.chars().take(64).collect())
+            .take(20)
+            .collect()
+    };
+    let list = |families: BTreeSet<String>| (!families.is_empty()).then(|| families.into_iter().collect::<Vec<_>>().join(", "));
+    let used = list(families(true)).map(|l| {
+        format!(
+            "the file's embedded fonts ({l}) are used until FigCraft closes; a saved copy can't carry them: install them to see its text as designed"
+        )
+    });
+    let not =
+        list(families(false)).map(|l| format!("the file has embedded fonts FigCraft doesn't use ({l}); install them to see the text as designed"));
+    used.into_iter().chain(not).collect()
 }

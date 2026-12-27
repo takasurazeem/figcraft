@@ -202,7 +202,8 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         }
     }
     let fonts: figcraft_format::sketch::FontLookup = Box::new(figcraft_text::fontdb::postscript_face);
-    let r = figcraft_format::sketch::try_import_with_fonts(bytes, name, Some(fonts))?;
+    let widths: figcraft_format::sketch::TextWidth = Box::new(sketch_text_width);
+    let r = figcraft_format::sketch::try_import_measured(bytes, name, Some(fonts), Some(widths))?;
     Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
         match_font_families(&mut doc);
         platform_tracking(&mut doc);
@@ -212,6 +213,22 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         reflow_overridden_text(&mut doc);
         figcraft_format::Loaded { issues: warnings, ..doc.into() }
     }))
+}
+
+/// How wide a line of an imported Sketch text is: `string` in the font of PostScript name `font` at `size` and
+/// `kerning`.
+fn sketch_text_width(string: &str, font: &str, size: f64, kerning: f64) -> Option<f64> {
+    let (family, style) = figcraft_text::fontdb::postscript_face(font)?;
+    let mut t = figcraft_doc::TextData::new(string);
+    t.auto_resize = figcraft_doc::TextAutoResize::WidthAndHeight;
+    (t.style.font_family, t.style.font_style, t.style.font_size) = (family, style, size);
+    t.style.letter_spacing = figcraft_doc::LetterSpacing::Pixels(kerning);
+    let mut doc = Document::new("");
+    let page = doc.first_page()?;
+    let id = doc.create(page, NodeKind::Text(t.into()), "", 0.0, 0.0, 1.0, 1.0).ok()?;
+    platform_tracking(&mut doc);
+    system_text(&mut doc);
+    Some(figcraft_text::auto_size(doc.node(id)?)?.0)
 }
 
 /// Instances of a stack sized apart from their main are laid out at their size, and texts in
