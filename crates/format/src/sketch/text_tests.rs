@@ -500,3 +500,17 @@ fn a_font_name_takes_another_weight() {
         assert_eq!(super::text::with_weight(name, weight), want);
     }
 }
+
+/// Where a text's letters lay as the file was saved comes along, scaled with a scaled instance.
+#[test]
+fn a_texts_saved_ink_is_kept() {
+    let label = with(text("Label", 0.0, 0.0, 28.0, 20.0, "Go", &[(0, 2, "Helvetica", 14.0, BLACK)]), "glyphBounds", json!("{{1, -1}, {14, 17}}"));
+    let mut i = instance("I", "S", 0.0, 50.0, 56.0, 40.0, &[]);
+    i["scale"] = json!(2);
+    let m = master("M", "S", "Symbol", 28.0, 20.0, vec![label]);
+    let z = sketch_zip("2026.3.1", 196, document(&["P", "Q"]), &[page("P", "Page", vec![i]), page("Q", "Symbols", vec![m])], &[]);
+    let (doc, _) = import(&z, "f").unwrap();
+    let mut inks: Vec<_> = doc.nodes().filter_map(|n| if let NodeKind::Text(t) = &n.kind { t.saved_ink } else { None }).collect();
+    inks.sort_by(|a, b| a[2].total_cmp(&b[2]));
+    assert_eq!(inks, [[1.0, -1.0, 15.0, 16.0], [2.0, -2.0, 30.0, 32.0]]);
+}

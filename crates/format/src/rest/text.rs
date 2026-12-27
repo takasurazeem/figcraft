@@ -89,6 +89,10 @@ fn paragraph(s: &Value, td: &mut TextData) {
         Some("SHAPE") => TextOutlined::Shape,
         _ => TextOutlined::No,
     };
+    td.saved_ink = s.get("textInk").and_then(Value::as_array).and_then(|v| {
+        let n = |i: usize| v.get(i)?.as_f64().filter(|n| n.is_finite());
+        Some([n(0)?, n(1)?, n(2)?, n(3)?])
+    });
     td.auto_resize = match text(s, "textAutoResize") {
         Some("HEIGHT") => TextAutoResize::Height,
         Some("WIDTH_AND_HEIGHT") => TextAutoResize::WidthAndHeight,

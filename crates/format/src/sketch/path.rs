@@ -185,29 +185,55 @@ pub(crate) fn shape_group(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, 
     out
 }
 
-/// `node` (REST JSON) and the layers in it without strokes.
-fn unstroked(node: &mut Value, depth: usize) {
-    if depth > 64 {
-        return;
-    }
+/// How far the borders of layer `l` reach past its outline.
+fn border_reach(l: &Value) -> f64 {
+    let borders = l.get("style").and_then(|s| s.get("borders")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let past = |b: &Value| {
+        let t = b.get("thickness").and_then(Value::as_f64).filter(|t| t.is_finite()).unwrap_or(1.0).clamp(0.0, 1e6);
+        match b.get("position").and_then(Value::as_i64).unwrap_or(0) {
+            1 => 0.0,
+            2 => t,
+            _ => t / 2.0,
+        }
+    };
+    borders.iter().filter(|b| b.get("isEnabled").and_then(Value::as_bool) == Some(true)).map(past).fold(0.0, f64::max)
+}
+
+/// `node`, a part of a combined shape, without its borders.
+fn unstroked(node: &mut Value) {
     if let Some(m) = node.as_object_mut() {
-        m.remove("strokes");
-        m.remove(super::style::MORE_BORDERS);
-        if let Some(kids) = m.get_mut("children").and_then(Value::as_array_mut) {
-            for k in kids {
-                unstroked(k, depth + 1);
-            }
+        for k in ["strokes", "individualStrokeWeights", super::style::MORE_BORDERS] {
+            m.remove(k);
         }
     }
 }
 
-/// Layer `l` of a shape group. A text in one gives its letters' outlines, as they are.
+/// What borders that reach `past` the outline of `part` add to its area: a band along that, whatever they look like.
+fn band(part: &Value, past: f64) -> Value {
+    let mut band = part.clone();
+    if let Some(m) = band.as_object_mut() {
+        m.remove("id");
+        m.remove("fills");
+        m.insert("strokes".into(), json!([{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 0, "a": 1}}]));
+        m.insert("strokeWeight".into(), json!(past * 2.0));
+        m.insert("strokeAlign".into(), json!("CENTER"));
+    }
+    band
+}
+
+/// Layer `l` of a shape group, which is drawn in the group's style only: its area. A text in one gives its letters'
+/// outlines, as they are.
 fn operand(cx: &mut Cx, l: &Value, world: Affine, depth: usize) -> Option<Value> {
-    let mut node = layer(cx, l, world, depth, false)?;
+    let mut node = letters_as_shapes(layer(cx, l, world, depth, false)?);
+    unstroked(&mut node);
+    Some(node)
+}
+
+fn letters_as_shapes(mut node: Value) -> Value {
     if let Some(m) = node.as_object_mut() {
         outlined(m, "LETTERS");
     }
-    Some(node)
+    node
 }
 
 /// Mark the text `node` as its letters' outlines, not letters the system draws: `how` is
@@ -222,7 +248,7 @@ pub(super) fn outlined(node: &mut JsonMap<String, Value>, how: &str) {
 
 /// A shape group of one shape: that shape in the group's place, with its name and style.
 fn single(cx: &mut Cx, l: &Value, only: &Value, parent: Affine, world: Affine, depth: usize, root: bool) -> Option<Value> {
-    let mut node = operand(cx, only, world, depth + 1)?;
+    let mut node = letters_as_shapes(layer(cx, only, world, depth + 1, false)?);
     let (cw, ch) = size(only);
     let child_world = world * local(only, cw, ch);
     let group = base(l, "GROUP", parent, child_world, cw, ch, root);
@@ -270,11 +296,22 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
         super::tree::extras(cx, l, h, &mut node);
         return Some(Value::Object(node));
     }
+    // One whose borders make it larger is its area and theirs.
+    let part = |cx: &mut Cx, c: &Value| {
+        let area = operand(cx, c, world, depth + 2)?;
+        let past = border_reach(c);
+        Some(if past > 0.0 && super::tree::count(cx) {
+            let band = band(&area, past);
+            synthetic(l, "UNION", parent, world, w, h, vec![area, band])
+        } else {
+            area
+        })
+    };
     let mut chain: Vec<Value> = Vec::new();
     let mut op = "UNION";
     for (i, run) in runs.iter().enumerate() {
         let operands: Vec<Value> = match run.as_slice() {
-            [one] => operand(cx, one, world, depth + 2).into_iter().collect(),
+            [one] => part(cx, one).into_iter().collect(),
             more => match compound(cx, more, winding) {
                 Some(net) => {
                     let mut node = base(more.first().copied().unwrap_or(l), "VECTOR", world, world, w, h, false);
@@ -284,17 +321,11 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
                     vec![Value::Object(node)]
                 }
                 // Not all paths: each one an operand of its own.
-                None => more.iter().filter_map(|c| operand(cx, c, world, depth + 2)).collect(),
+                None => more.iter().filter_map(|c| part(cx, c)).collect(),
             },
         };
         if operands.is_empty() {
             continue;
-        }
-        // Sketch draws a shape group in the group's style only. Its operands' own borders go: a
-        // FigCraft operand with only a stroke gives its stroke's band, not its area.
-        let mut operands = operands;
-        for o in &mut operands {
-            unstroked(o, 0);
         }
         let this = run.first().map_or("UNION", |c| boolean_op(c));
         if i > 0 && this != op && chain.len() > 1 {
@@ -322,7 +353,7 @@ fn combined(cx: &mut Cx, l: &Value, kids: &[Value], parent: Affine, world: Affin
 /// them isn't a path (a group, text, …).
 fn compound(cx: &mut Cx, run: &[&Value], winding: WindingRule) -> Option<VectorNetwork> {
     const PATHS: [&str; 6] = ["shapePath", "rectangle", "oval", "star", "polygon", "triangle"];
-    if run.iter().any(|c| !c.get("_class").and_then(Value::as_str).is_some_and(|k| PATHS.contains(&k))) {
+    if run.iter().any(|c| border_reach(c) > 0.0 || !c.get("_class").and_then(Value::as_str).is_some_and(|k| PATHS.contains(&k))) {
         return None;
     }
     let mut out = VectorNetwork::default();

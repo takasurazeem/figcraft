@@ -432,21 +432,22 @@ fn lit(base: [f32; 4], add: f32, c: f32) -> [u8; 4] {
 /// Bilinear sample of premultiplied `p` at pixel coordinates `(x, y)` (centres at +0.5), each
 /// channel 0..=255; transparent outside.
 fn sample(p: &Pixmap, x: f32, y: f32) -> [f32; 4] {
-    let (w, h) = (p.width() as i64, p.height() as i64);
+    let px = p.data().as_chunks::<4>().0;
+    sampled((p.width(), p.height()), |i| px.get(i).map(|p| p.map(f32::from)), x, y)
+}
+
+/// [`sample`] of a `w` × `h` picture whose pixels `at` gives.
+fn sampled((w, h): (u32, u32), at: impl Fn(usize) -> Option<[f32; 4]>, x: f32, y: f32) -> [f32; 4] {
+    let (w, h) = (i64::from(w), i64::from(h));
     let (x, y) = (x - 0.5, y - 0.5);
     let (x0, y0) = (x.floor(), y.floor());
     let (tx, ty) = (x - x0, y - y0);
     let (x0, y0) = (x0 as i64, y0 as i64);
-    let data = p.data();
     let px = |xi: i64, yi: i64| -> [f32; 4] {
         if xi < 0 || yi < 0 || xi >= w || yi >= h {
             return [0.0; 4];
         }
-        let i = ((yi * w + xi) * 4) as usize;
-        match data.get(i..i + 4) {
-            Some(s) => [f32::from(s[0]), f32::from(s[1]), f32::from(s[2]), f32::from(s[3])],
-            None => [0.0; 4],
-        }
+        at((yi * w + xi) as usize).unwrap_or([0.0; 4])
     };
     let (a, b, c, d) = (px(x0, y0), px(x0 + 1, y0), px(x0, y0 + 1), px(x0 + 1, y0 + 1));
     std::array::from_fn(|k| {
@@ -923,28 +924,37 @@ fn brighten(p: &mut Pixmap, by: f32) {
 }
 
 /// `back`, the backdrop, as seen through glass `g` before its lens moves it: frosted, brightened and
-/// made more or less colourful. `seen`: what the frost takes in, see [`EffectFrame::seen`].
-fn through(g: &Glass, back: &Pixmap, pad: u32, scale: f64, seen: Option<figcraft_geom::kurbo::Rect>, corner: (f64, f64), exact: bool) -> Pixmap {
+/// made more or less colourful.
+fn through(g: &Glass, back: &Pixmap, scale: f64) -> Pixmap {
+    let mut frosted = back.clone();
+    fx::blur(&mut frosted, g.frost / 2.0 * scale);
+    brighten(&mut frosted, g.brightness as f32);
+    fx::saturate(&mut frosted, g.saturation as f32, fx::REC_601);
+    frosted
+}
+
+/// `back` frosted by a glass that pulls, before its lens moves it, which is before it is brightened: `exact`, in the
+/// numbers between the levels that the system still has then. `seen`: what the frost takes in, see [`EffectFrame::seen`].
+fn frosted(g: &Glass, frame: EffectFrame<'_>) -> Vec<[f32; 4]> {
+    let EffectFrame { shape, back, pad, xf, scale, seen, exact, .. } = frame;
     let mut frosted = back.clone();
     let sigma = g.frost / 2.0 * scale;
     if let Some(r) = seen {
         crate::backdrop::extend_from(&mut frosted, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
         if exact {
-            // The colours are still numbers of 16 bits then, not whole levels.
-            let (by, colour) = (g.brightness as f32, g.saturation as f32);
-            crate::system_backdrop::soften(&mut frosted, sigma, move |[r, g, b, a]| {
-                let [r, g, b] = [r, g, b].map(|c| (c + by * 255.0).clamp(0.0, a));
-                fx::saturated([r, g, b, a], colour, fx::REC_601)
-            });
-            return frosted;
+            return crate::system_backdrop::softened(&frosted, sigma);
         }
-        fx::system_blur(&mut frosted, sigma, corner, pad);
+        fx::system_blur(&mut frosted, sigma, crate::backdrop::corner(shape, xf), pad);
     } else {
         fx::blur(&mut frosted, sigma);
     }
-    brighten(&mut frosted, g.brightness as f32);
-    fx::saturate(&mut frosted, g.saturation as f32, fx::REC_601);
-    frosted
+    frosted.data().as_chunks::<4>().0.iter().map(|p| p.map(f32::from)).collect()
+}
+
+/// `px`, premultiplied and of levels, as glass `g` shows it: brighter and more or less colourful.
+fn toned(g: &Glass, [r, green, b, a]: [f32; 4]) -> [f32; 4] {
+    let [r, green, b] = [r, green, b].map(|c| (c + g.brightness as f32 * 255.0).clamp(0.0, a.max(0.0)));
+    fx::saturated([r, green, b, a], g.saturation as f32, fx::REC_601)
 }
 
 /// How far in from the edge the lens of a glass that pulls starts (document units).
@@ -1022,18 +1032,90 @@ impl Light {
     }
 }
 
+/// `p` moved by part of a pixel, `by` (0 to 1) each way: to the right and down, or back.
+fn moved(p: &Pixmap, by: (f64, f64), back: bool) -> Option<Pixmap> {
+    let mut out = Pixmap::new(p.width(), p.height())?;
+    let (w, h) = (i64::from(p.width()), i64::from(p.height()));
+    let px = p.data().as_chunks::<4>().0;
+    let at = |x: i64, y: i64| if x < 0 || y < 0 || x >= w || y >= h { [0; 4] } else { px.get((y * w + x) as usize).copied().unwrap_or([0; 4]) };
+    let (fx, fy, next) = (by.0 as f32, by.1 as f32, if back { 1 } else { -1 });
+    fx::rows_mut(out.data_mut(), w as usize, |y0, rows| {
+        for (i, to) in rows.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = ((i as i64) % w, y0 as i64 + (i as i64) / w);
+            let (a, b, c, d) = (at(x, y), at(x + next, y), at(x, y + next), at(x + next, y + next));
+            *to = std::array::from_fn(|k| {
+                let mix = |a: u8, b: u8, t: f32| f32::from(a) + (f32::from(b) - f32::from(a)) * t;
+                let (top, bottom) = (mix(a[k], b[k], fx), mix(c[k], d[k], fx));
+                (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8
+            });
+        }
+    });
+    Some(out)
+}
+
+/// [`pulled`] as the system draws it: on pixels that start where the layer's box does. Where that is between two of the
+/// image's, what lies behind is moved onto them and the glass back, each softened by that. Measured half way between two;
+/// elsewhere it is drawn where it lies.
+fn on_own_pixels(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
+    let EffectFrame { shape, back, pad, size: (w, h), xf, uncut, seen, exact, .. } = frame;
+    let own = figcraft_geom::transform_rect_bbox(xf, shape.0.bounding_box());
+    let part = |v: f64| {
+        let f = v - (v + 1e-3).floor();
+        if (f - 0.5).abs() < 0.05 { f } else { 0.0 }
+    };
+    let by = (part(own.x0), part(own.y0));
+    if !exact || by == (0.0, 0.0) || !(own.x0.is_finite() && own.y0.is_finite()) {
+        return pulled(g, frame);
+    }
+    let _held = crate::layer_budget::Held::take(back.width(), back.height(), 3)?;
+    let shift = -figcraft_geom::kurbo::Vec2::new(by.0, by.1);
+    let behind = moved(back, by, true)?;
+    let there = EffectFrame { back: &behind, xf: Affine::translate(shift) * xf, uncut: true, seen: seen.map(|r| r + shift), ..frame };
+    let mut drawn = pulled(g, there)?;
+    // Nothing of it lies past the box there.
+    let (x, y) = (own.x0 + shift.x, own.y0 + shift.y);
+    let (right, bottom) = ((own.x1 + shift.x - 1e-3).ceil(), (own.y1 + shift.y - 1e-3).ceil());
+    let within = |i: usize| {
+        let at = ((i % w as usize) as f64, (i / w as usize) as f64);
+        at.0 > x - 0.5 && at.1 > y - 0.5 && at.0 < right && at.1 < bottom
+    };
+    drawn.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate().filter(|(i, _)| !within(*i)).for_each(|(_, px)| *px = [0; 4]);
+    let mut drawn = moved(&drawn, by, false)?;
+    // Where it ends within a pixel, what lies behind shows in the rest of that.
+    let share = |i: usize, w: usize| {
+        let on = |i: Option<usize>, t: f64| i.filter(|i| within(*i)).map_or(0.0, |_| t);
+        let (left, up) = ((!i.is_multiple_of(w)).then(|| i - 1), i.checked_sub(w));
+        let row = |i: Option<usize>, left: Option<usize>| on(i, 1.0 - by.0) + on(left, by.0);
+        row(Some(i), left) * (1.0 - by.1) + row(up, up.zip(left).map(|(u, _)| u - 1)) * by.1
+    };
+    let (stride, pad) = (back.width() as usize, pad as usize);
+    for (i, px) in drawn.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let left = 1.0 - share(i, w as usize);
+        if left > 1e-3
+            && let Some(under) = back.data().as_chunks::<4>().0.get((i / w as usize + pad) * stride + i % w as usize + pad)
+        {
+            *px = std::array::from_fn(|k| (f64::from(px[k]) + f64::from(under[k]) * left).round().min(255.0) as u8);
+        }
+    }
+    if !uncut {
+        fx::mask_by(&mut drawn, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h, true)?, false);
+    }
+    Some(drawn)
+}
+
 /// [`glass`] whose lens pulls the backdrop towards the centre of the layer's bounds ([`Glass::pull`]):
 /// each way by how far out it is of the half size, and by how much of the outline's blur
 /// (`depth`) is missing there.
 fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, .. } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, .. } = frame;
     let sigma = (g.depth * scale).clamp(0.05, 200.0);
     let m = (3.5 * sigma).ceil() as u32 + 1;
     let shapes = std::slice::from_ref(shape);
     let cut = spread_alpha(shapes, 0.0, xf, w, h, true)?;
     let lens = spread_alpha(shapes, -PULL_INSET, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m, true)?;
     let soft = soft_coverage(&lens, sigma, m as usize, w as usize, h as usize);
-    let frosted = through(g, back, pad, scale, seen, crate::backdrop::corner(shape, xf), exact);
+    let frosted = frosted(g, frame);
+    let behind = |x: f32, y: f32| sampled((back.width(), back.height()), |i| frosted.get(i).copied(), x, y);
     let bounds = shape.0.bounding_box();
     let (centre, half) = (bounds.center(), (bounds.width() / 2.0, bounds.height() / 2.0));
     if !(xf.determinant().abs() > 1e-12 && half.0 > 0.0 && half.1 > 0.0) {
@@ -1063,12 +1145,13 @@ fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 // A stretched layer is moved further than what was read round it: no further than that.
                 let within = |v: f64, at: f32, side: u32| (v as f32).clamp(-at, (side + 2 * pad) as f32 - at);
                 let (mx, my) = (within(a * lx + c * ly, bx, w), within(b * lx + d * ly, by, h));
-                let mut seen = sample(&frosted, bx + mx, by + my);
+                let mut seen = behind(bx + mx, by + my);
                 if k > 0.001 && mx.abs().max(my.abs()) * k * PULL_RED > ONE_SAMPLE_SPLIT_PX {
                     let (r, b) = (1.0 + PULL_RED * k, 1.0 - PULL_BLUE * k);
-                    let (red, blue) = (sample(&frosted, bx + mx * r, by + my * r), sample(&frosted, bx + mx * b, by + my * b));
+                    let (red, blue) = (behind(bx + mx * r, by + my * r), behind(bx + mx * b, by + my * b));
                     seen = [red[0], seen[1], blue[2], seen[3].max(red[3]).max(blue[3])];
                 }
+                let seen = toned(g, seen);
                 let shine = light.as_ref().map_or(0.0, |l| l.at(i, out)) * bright;
                 // Nothing behind the glass, nothing lit.
                 dst_px.copy_from_slice(&lit(seen, shine * seen[3] / 255.0, coverage));
@@ -1082,10 +1165,10 @@ fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
 /// `back`, its backdrop padded by `pad` pixels each way, at `scale` device pixels per unit. `rect`:
 /// the rounded rectangle the shape is, when it is one, so its fields are worked out in closed form.
 pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, .. } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, .. } = frame;
     let g = g.sanitized();
     if g.pull {
-        return pulled(&g, frame);
+        return on_own_pixels(&g, frame);
     }
     let depth = (g.depth * scale).clamp(1.0, 1024.0);
     let bevel = (BEVEL * scale).min(1024.0);
@@ -1111,7 +1194,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
             Geometry::Fields(fields, shift)
         }
     };
-    let frosted = through(&g, back, pad, scale, seen, crate::backdrop::corner(shape, xf), exact);
+    let frosted = through(&g, back, scale);
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
     // The centre of the layer's bounds in its own frame (see `own_frame`), which `splay` bends away
@@ -1277,6 +1360,24 @@ mod tests {
         let k = ONE_SAMPLE_SPLIT_PX * 2.0 / 2.0;
         assert_eq!(dispersed(&p, 20.3, 2.0, 2.0, 0.0, k), dispersion_window(&p, 20.3, 2.0, 2.0, 0.0, k));
         assert_ne!(dispersed(&p, 20.3, 2.0, 2.0, 0.0, k), dispersed(&p, 20.3, 2.0, 2.0, 0.0, 0.0));
+    }
+
+    /// Moved half a pixel there and back, an edge is spread over the pixels beside it: a quarter, three quarters.
+    #[test]
+    fn a_picture_moved_there_and_back_is_softer() {
+        let mut p = Pixmap::new(6, 1).unwrap();
+        p.data_mut().as_chunks_mut::<4>().0.iter_mut().skip(3).for_each(|px| *px = [255; 4]);
+        let back = moved(&moved(&p, (0.5, 0.0), true).unwrap(), (0.5, 0.0), false).unwrap();
+        let row: Vec<u8> = back.pixels().iter().map(|p| p.alpha()).collect();
+        assert_eq!(row[1..5], [0, 64, 192, 255]);
+    }
+
+    /// Glass that pulls is brightened after its lens: what that takes in isn't cut off at white before.
+    #[test]
+    fn a_pulling_glass_brightens_last() {
+        let g = Glass { pull: true, brightness: 0.1, saturation: 1.0, ..Glass::default() };
+        assert_eq!(toned(&g, [100.0, 240.0, 0.0, 255.0]), [125.5, 255.0, 25.5, 255.0]);
+        assert_eq!(toned(&g, [100.0, 20.0, 0.0, 110.0]), [110.0, 45.5, 25.5, 110.0]);
     }
 
     /// A `w` × `h` coverage with the rectangles `rects` (x, y, width, height) filled.

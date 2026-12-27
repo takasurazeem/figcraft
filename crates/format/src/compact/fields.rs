@@ -562,6 +562,7 @@ fn eq_text_data(a: &TextData, b: &TextData) -> bool {
         && eq_opt_exact(&a.saved_size, &b.saved_size)
         && a.system_text == b.system_text
         && a.outlined == b.outlined
+        && eq_opt_exact(&a.saved_ink, &b.saved_ink)
 }
 
 pub(super) fn exact_kind_eq(a: &NodeKind, b: &NodeKind) -> bool {

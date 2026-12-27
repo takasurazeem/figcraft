@@ -130,3 +130,41 @@ fn fills_of_a_clipping_frame_meet_its_edge() {
     assert!((sheer - 0.8).abs() < 0.02, "each half of 0.8: {sheer}");
     assert!((opaque - 0.5).abs() < 0.02, "half of what they come to: {opaque}");
 }
+
+/// A frame in the clip that has a fill and layers over it is cut once by the clip's edge, also where it takes in all of what
+/// the clip shows.
+#[test]
+fn a_filled_frame_in_a_clip_is_cut_once() {
+    let got = at_the_side(true, |d, f| {
+        let inner = d.create(f, NodeKind::Frame, "Inner", 0.0, 0.0, 20.0, 16.0).unwrap();
+        let n = d.get_mut(inner).unwrap();
+        (n.fills, n.clip) = (vec![Paint::solid(Color::WHITE)], true);
+        black(d, inner);
+    });
+    // Its own edge, there too, and the clip's.
+    assert!((got - 0.25).abs() < 0.01, "{got}");
+}
+
+/// What a background blur takes in ends where a frame round it clips: past that lies more of what is at the clip's edge.
+#[test]
+fn a_blur_takes_in_what_a_clip_shows() {
+    let across = |clip: bool| {
+        let mut d = Document::new("blur");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let board = d.create(page, NodeKind::Frame, "Board", 0.0, 0.0, 60.0, 20.0).unwrap();
+        d.get_mut(board).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        let frame = d.create(board, NodeKind::Frame, "Frame", 0.0, 0.0, 30.0, 20.0).unwrap();
+        let n = d.get_mut(frame).unwrap();
+        (n.fills, n.clip) = (vec![Paint::solid(Color::WHITE)], clip);
+        let pane = d.create(frame, NodeKind::Rectangle, "Pane", 0.0, 0.0, 60.0, 20.0).unwrap();
+        let n = d.get_mut(pane).unwrap();
+        (n.fills, n.effects) = (vec![], vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(8.0)), visible: true }]);
+        let opts = Options { lod: false, ..Default::default() };
+        render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 60, height: 20 }, &opts).unwrap().pixel(28, 10).unwrap().red()
+    };
+    assert_eq!(across(true), 255);
+    assert!(across(false) < 200, "{}", across(false));
+}

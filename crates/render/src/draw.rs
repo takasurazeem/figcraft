@@ -1433,7 +1433,9 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // The system's graphics draw the backdrop effects first, then the shadows over them and the
     // content over both: the blur doesn't take the shadows in, and along the edge they stay whole.
     let straight_on = !ctx.casting && blends_through(ctx.doc, n, ctx.system_drawing);
-    let back_first = casts && ctx.system_drawing && (straight_on || n.blend != BlendMode::PassThrough || !content_blends(ctx.doc, n));
+    // A symbol's instance without its fills is one picture over its shadows.
+    let back_first =
+        casts && ctx.system_drawing && !shadow::unfilled(n) && (straight_on || n.blend != BlendMode::PassThrough || !content_blends(ctx.doc, n));
     let through = straight_on && (back_first || !(casts || first_back.is_some()));
     // Likewise with a backdrop of its own kept apart for its shadows: the content is drawn again,
     // onto that backdrop, so its blend modes reach it as they do without the shadows.
@@ -1846,11 +1848,12 @@ fn content_blends(doc: &Document, n: &Node) -> bool {
 }
 
 /// Whether an inner shadow of `n` has a blend mode of its own that reaches the backdrop its effects
-/// put in the layer, as the system's own graphics draw it.
+/// put in the layer, or what lies under it where it has no fill, as the system's own graphics draw it.
 fn inner_shadows_blend(doc: &Document, n: &Node) -> bool {
     let own =
         |e: &Effect| e.visible && matches!(&e.kind, EffectKind::InnerShadow(s) if !matches!(s.blend, BlendMode::Normal | BlendMode::PassThrough));
-    n.effects.iter().any(own) && backdrop::has_effects(n) && doc.system_drawing(n.id)
+    let bare = || !n.fills.iter().any(|f| f.visible && f.opacity > 0.0);
+    n.effects.iter().any(own) && (backdrop::has_effects(n) || bare()) && doc.system_drawing(n.id)
 }
 
 /// Whether `n` has a blend mode of its own, or lets one of what it paints reach what lies under it.
@@ -1866,6 +1869,17 @@ fn blends_below(doc: &Document, n: &Node) -> bool {
 fn paints_blend(n: &Node) -> bool {
     let own = |p: &Paint| p.visible && !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough);
     n.paints().any(own)
+}
+
+/// The boxes of the frames round `n` that clip it, in the pixels `lxf` puts `n` in.
+fn clips_round<'a>(doc: &'a Document, n: &Node, lxf: Affine) -> impl Iterator<Item = Rect> + 'a {
+    let up = |n: &Node| doc.node(n.parent?);
+    let own = doc.world_transform(n.id);
+    let placed = (own.determinant().abs() > 1e-12).then(|| lxf * own.inverse());
+    std::iter::successors(up(n), move |n| up(n))
+        .take(crate::MAX_EXPORT_DEPTH)
+        .filter(|f| f.clip && f.kind.is_frame_like())
+        .filter_map(move |f| Some(figcraft_geom::transform_rect_bbox(placed? * doc.world_transform(f.id), f.local_rect())))
 }
 
 /// Node `n`'s backdrop effects through its backdrop outline `sh`, for its `size` layer at `at` on
@@ -1886,16 +1900,24 @@ fn backdrop_layer(
     let p = i32::try_from(pad).unwrap_or(0);
     let back = backdrop::backdrop(pix, ctx.under, lx.saturating_sub(p), ly.saturating_sub(p), lw + pad * 2, lh + pad * 2)?;
     let canvas = || backdrop::canvas(pix, ctx.under) - figcraft_geom::kurbo::Vec2::new(f64::from(lx), f64::from(ly));
-    let seen = ctx.system_drawing.then(|| backdrop::seen(sh, lxf).intersect(canvas()));
+    // The picture that is blurred ends with the image and with each frame round the layer that clips it; what glass shows
+    // goes on past those frames.
+    let glass = n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::Glass(_)));
+    let seen = ctx.system_drawing.then(|| {
+        let whole = backdrop::seen(sh, lxf).intersect(canvas());
+        if glass { whole } else { clips_round(ctx.doc, n, lxf).fold(whole, |seen, c| seen.intersect(c)) }
+    });
     let half = seen.filter(|_| backdrop::blurs_at_half(n, ctx.scale)).and_then(|seen| {
         let on = Image::of(pix, ctx.under).at_pixel(at).at;
         let there = figcraft_geom::kurbo::Vec2::new(f64::from(on.0), f64::from(on.1));
+        let whole = backdrop::seen(sh, lxf);
+        let ends = (seen.x1 >= whole.x1 - 1e-6, seen.y1 >= whole.y1 - 1e-6);
         let corner = backdrop::corner(sh, lxf);
         let corner = (corner.0 + there.x, corner.1 + there.y);
         let export = ctx
             .export
             .filter(|e| crate::system_backdrop::drawn_there(ctx.doc, e, n.id, sh, corner) && !crate::system_backdrop::in_glass(ctx.doc, n.id));
-        let mut half = export.and_then(|_| crate::system_backdrop::beneath(ctx, n.id, corner, seen + there))?;
+        let mut half = export.and_then(|_| crate::system_backdrop::beneath(ctx, n.id, corner, seen + there, ends))?;
         half.at = (half.at.0 - i64::from(on.0), half.at.1 - i64::from(on.1));
         Some(half)
     });
@@ -2461,6 +2483,57 @@ fn from_opaque(paints: &[Paint]) -> &[Paint] {
     paints.get(paints.iter().rposition(hides).unwrap_or(0)..).unwrap_or(paints)
 }
 
+/// Where the letters of a text lie past its box.
+enum Past {
+    /// Nowhere that matters: they are all drawn.
+    No,
+    /// Partly: the box cuts them.
+    Cut,
+    /// So far up that none is drawn.
+    Gone,
+}
+
+/// Where the text `t` of `n` shows where its lines don't fit its box: in that. In a file its app saved, where the letters
+/// lay then as well, and a pixel round the box.
+fn text_shows(n: &Node, t: &figcraft_doc::TextData) -> Rect {
+    t.saved_ink.map_or(n.local_rect(), |[x0, y0, x1, y1]| Rect::new(x0, y0, x1, y1).union(n.local_rect().inflate(1.0, 1.0)))
+}
+
+/// The box `r` with its sides moved out to whole pixels of what `xf` puts it on, where it is upright there.
+fn on_pixels_round(r: Rect, xf: Affine) -> Rect {
+    const HAIR: f64 = 1e-3;
+    if !is_axis_aligned(xf) || xf.determinant().abs() < 1e-12 {
+        return r;
+    }
+    let on = figcraft_geom::transform_rect_bbox(xf, r).inflate(-HAIR, -HAIR).expand();
+    figcraft_geom::transform_rect_bbox(xf.inverse(), on)
+}
+
+/// Where the letters of the text `t` of `n` lie past its box, on a page the system draws: it keeps what a text shows to
+/// that ([`text_shows`]), and draws none where it would start more than the box's height above it.
+fn text_past_its_box(ctx: &Ctx, n: &Node, t: &figcraft_doc::TextData) -> Past {
+    use figcraft_geom::Shape;
+    const HAIR: f64 = 0.01;
+    if !ctx.system_drawing || !t.system_text || t.path.is_some() || t.outlined != figcraft_doc::TextOutlined::No {
+        return Past::No;
+    }
+    let Some((layout, dy)) = figcraft_text::layout_node(n) else { return Past::No };
+    if dy < -n.height - HAIR {
+        return Past::Gone;
+    }
+    // Lines that fit, or nearly so, aren't cut, wherever their letters reach.
+    const NEARLY: f64 = 1.0;
+    let wide = layout.lines.iter().map(|l| l.width).fold(0.0, f64::max);
+    if wide <= n.width + NEARLY && layout.height <= n.height + NEARLY {
+        return Past::No;
+    }
+    let letters = layout.to_path();
+    let ink = if letters.elements().is_empty() { Rect::ZERO } else { letters.bounding_box() + figcraft_geom::kurbo::Vec2::new(0.0, dy) };
+    let shows = text_shows(n, t);
+    let within = ink.x0 > shows.x0 - HAIR && ink.y0 > shows.y0 - HAIR && ink.x1 < shows.x1 + HAIR && ink.y1 < shows.y1 + HAIR;
+    if within { Past::No } else { Past::Cut }
+}
+
 /// [`draw_content`] of the text `t` of `n`.
 fn draw_text(ctx: &Ctx, pix: &mut Pixmap, (n, t): (&Node, &figcraft_doc::TextData), xf: Affine, surface: Surface) {
     let (w, h) = (n.width, n.height);
@@ -2576,7 +2649,13 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             lod::greek_text(pix, n, xf, text_box_bounds(n));
             surface.draw_inner(pix);
         }
-        NodeKind::Text(t) => draw_text(ctx, pix, (n, t), xf, surface),
+        NodeKind::Text(t) => match text_past_its_box(ctx, n, t) {
+            Past::No => draw_text(ctx, pix, (n, t), xf, surface),
+            Past::Cut => {
+                draw_cut_to(ctx, pix, (n, on_pixels_round(text_shows(n, t), xf)), xf, None, |ctx, pix, xf| draw_text(ctx, pix, (n, t), xf, surface))
+            }
+            Past::Gone => {}
+        },
         _ => {
             let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. });
             let splatted = ctx.lod && closed && lod::splat_fills(ctx, pix, n, xf);
@@ -2597,7 +2676,8 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 && (!(strokes_under && n.has_visible_stroke()) || border == Some(Border::Together))
                 && n.fills.iter().any(|f| f.visible)
                 && (together || sees_backdrop(doc, n))
-                && !clip_covers(n, xf, (pix.width(), pix.height()), ctx.system_edges);
+                // A clip round it cuts both as well: together then, also where the frame takes in all of that.
+                && (ctx.cut.is_some() || !clip_covers(n, xf, (pix.width(), pix.height()), ctx.system_edges));
             let bordered = std::cell::Cell::new(false);
             let contents = |p: &mut Pixmap, at: Affine, below: &Pixmap, place: (i32, i32), clip: &Mask| {
                 // The system's graphics cut the frame once its contents are in it: what these see goes on past it.
@@ -2613,7 +2693,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             };
             // The system's graphics cut each fill and inner shadow on its own; as one surface, several fills too, where a
             // plain fill shows and nothing under it blends by a mode of its own.
-            let each = ctx.system_drawing && !is_one_surface(n);
+            let each = ctx.system_drawing && !is_one_surface(n) && !shadow::unfilled(n);
             let fills_alone = |pix: &mut Pixmap| {
                 let Some((path, rule)) = &outline else { return };
                 let alone = Surface { back: surface.back, on: surface.on, ..Surface::default() };
@@ -2930,14 +3010,28 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeI
     backdrop::replace(pix, (ax, ay), &onto, None);
 }
 
+/// `n`'s children, cut to its box, or to `clip` where its outline is another.
 fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, clip: Option<&BezPath>) {
+    draw_cut_to(ctx, pix, (n, n.local_rect()), xf, clip, |ctx, pix, xf| draw_children(ctx, pix, n, xf, depth));
+}
+
+/// What `draw` draws on the pixmap and with the transform it is given, cut to the box `own` of `n`, or to `clip` where its
+/// outline is another.
+fn draw_cut_to(
+    ctx: &Ctx,
+    pix: &mut Pixmap,
+    (n, own): (&Node, Rect),
+    xf: Affine,
+    clip: Option<&BezPath>,
+    draw: impl FnOnce(&Ctx, &mut Pixmap, Affine),
+) {
     let (pw, ph) = (pix.width(), pix.height());
-    let dev = device_rect(xf, n.local_rect());
+    let dev = device_rect(xf, own);
     let Some(ir) = int_rect(dev, (pw, ph)) else { return };
     // A clip that takes in the whole pixmap cuts nothing off here (a frame larger than the view,
     // or than the band or patch of it being drawn): the children draw as they are.
-    if clip_covers(n, xf, (pw, ph), ctx.system_edges) {
-        draw_children(ctx, pix, n, xf, depth);
+    if own == n.local_rect() && clip_covers(n, xf, (pw, ph), ctx.system_edges) {
+        draw(ctx, pix, xf);
         return;
     }
     let Some(_held) = crate::layer_budget::Held::take(ir.width(), ir.height(), 1) else { return };
@@ -2956,7 +3050,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
     let mask = if rect_clip {
         None
     } else {
-        let own_box = (square_aligned && clip.is_none()).then(|| n.local_rect().to_path(0.1));
+        let own_box = (square_aligned && clip.is_none()).then(|| own.to_path(0.1));
         clip.or(own_box.as_ref()).and_then(|p| Some((p, ts_path(p)?))).and_then(|(own, cp)| {
             let mut m = Mask::new(ir.width(), ir.height())?;
             crate::fine_edges::clip(
@@ -2987,7 +3081,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
     let cut = mask.as_mut().filter(|_| ctx.system_edges && !ctx.casting).map(|m| crate::steps::Cut::take(m, (lx, ly), ctx.under, ctx.cut));
     {
         let under = Under { clip: mask.as_ref(), replaces: true, ..Under::new(pix, (lx, ly), ctx.under) };
-        draw_children(&Ctx { under: Some(&under), cut: cut.as_ref().or(ctx.cut), ..*ctx }, &mut layer, n, lxf, depth);
+        draw(&Ctx { under: Some(&under), cut: cut.as_ref().or(ctx.cut), ..*ctx }, &mut layer, lxf);
     }
     backdrop::replace(pix, (lx, ly), &layer, mask.as_ref().map(|m| (m, (0, 0))));
 }

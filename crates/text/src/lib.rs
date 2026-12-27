@@ -162,8 +162,9 @@ pub fn layout_node(n: &Node) -> Option<(std::sync::Arc<TextLayout>, f64)> {
 
 /// How far down its box the lines `l` of text `n` start.
 fn aligned(n: &Node, t: &figcraft_doc::TextData, l: &TextLayout) -> f64 {
-    // A stack can stretch an auto-size text: the system's text drawing then aligns it in its box.
-    let stretched = t.system_text && n.height > l.height + 0.5;
+    // The box of an auto-size text can be of another height (a stack stretches it): the system's text drawing then
+    // aligns it in that.
+    let stretched = t.system_text && (n.height - l.height).abs() > 0.5;
     match (t.auto_resize, t.align_v) {
         (TextAutoResize::WidthAndHeight | TextAutoResize::Height, _) if !stretched => 0.0,
         (_, TextAlignV::Top) => 0.0,

@@ -234,20 +234,30 @@ fn open_operands_of_booleans_are_closed() {
     assert_eq!(network.regions.len(), 1);
 }
 
-/// Sketch draws a shape group in the group's style only: its operands' own borders go, so a
-/// FigCraft operand gives its area to the operation, not a stroke's band.
+/// Sketch draws a shape group in the group's style only, of parts as large as their own borders make them: those on the
+/// edge's centre or outside it. A part is its area then, and a band as wide as they reach to either side; one without such
+/// borders is its area alone, not a border's band.
 #[test]
-fn shape_group_operands_lose_their_borders() {
-    let border = json!([{"_class": "border", "isEnabled": true, "fillType": 0, "color": color(0.0, 0.0, 0.0, 1.0), "position": 0, "thickness": 8}]);
-    let outer = styled(with_op(rect("Outer", 0.0, 0.0, 100.0, 100.0), 1), "borders", border.clone());
-    let hole = styled(with_op(rect("Hole", 25.0, 25.0, 50.0, 50.0), 1), "borders", border);
-    let g = styled(shape_group("Pin", 0.0, 0.0, 100.0, 100.0, vec![outer, hole]), "fills", json!([solid_fill(0.0, 0.0, 1.0, 1.0)]));
-    let doc = open(vec![g]);
-    let pin = node(&doc, "Pin");
-    assert!(matches!(pin.kind, NodeKind::BooleanOp { op: BoolOp::Subtract }), "{:?}", pin.kind);
-    assert_eq!(pin.fills.len(), 1);
-    for name in ["Outer", "Hole"] {
-        assert!(node(&doc, name).strokes.is_empty(), "{name}: {:?}", node(&doc, name).strokes);
+fn borders_of_a_shape_groups_parts_make_them_larger() {
+    let border = |position: i64| json!([{"_class": "border", "isEnabled": true, "fillType": 0, "color": color(1.0, 0.0, 0.0, 0.5), "position": position, "thickness": 8}]);
+    for (position, band) in [(0, Some(8.0)), (1, None), (2, Some(16.0))] {
+        let outer = styled(with_op(rect("Outer", 0.0, 0.0, 100.0, 100.0), 1), "borders", border(position));
+        let hole = styled(with_op(rect("Hole", 25.0, 25.0, 50.0, 50.0), 1), "borders", border(position));
+        let g = styled(shape_group("Pin", 0.0, 0.0, 100.0, 100.0, vec![outer, hole]), "fills", json!([solid_fill(0.0, 0.0, 1.0, 1.0)]));
+        let doc = open(vec![g]);
+        let pin = node(&doc, "Pin");
+        assert!(matches!(pin.kind, NodeKind::BooleanOp { op: BoolOp::Subtract }), "{:?}", pin.kind);
+        assert_eq!((pin.fills.len(), pin.children.len()), (1, 2));
+        for name in ["Outer", "Hole"] {
+            let parts: Vec<_> = doc.nodes().filter(|n| n.name == name).collect();
+            let areas = parts.iter().filter(|n| n.strokes.is_empty()).count();
+            let bands: Vec<_> = parts.iter().filter(|n| !n.strokes.is_empty()).map(|n| (n.strokes.len(), n.stroke.weight, n.stroke.align)).collect();
+            let expected: Vec<_> = band.iter().map(|w| (1, *w, figcraft_doc::StrokeAlign::Center)).collect();
+            assert_eq!((areas, bands), (1, expected), "{name}, position {position}");
+            if band.is_some() {
+                assert!(matches!(doc.node(parts[0].parent.unwrap()).unwrap().kind, NodeKind::BooleanOp { op: BoolOp::Union }));
+            }
+        }
     }
 }
 

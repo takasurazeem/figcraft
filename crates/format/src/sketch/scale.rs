@@ -77,6 +77,11 @@ fn walk(v: &mut Value, k: f64, deep: bool, depth: usize) {
                             *v = json!(if key == "scale" && n == 0.0 { k } else { n * k });
                         }
                     }
+                    Value::String(rect) if key == "glyphBounds" => {
+                        if let Some([x, y, w, h]) = super::text::numbers(rect).map(|r| r.map(|n| n * k)) {
+                            *v = json!(format!("{{{{{x}, {y}}}, {{{w}, {h}}}}}"));
+                        }
+                    }
                     Value::Array(a) if matches!(key, "radii" | "dashPattern") => {
                         for n in a {
                             if let Some(was) = n.as_f64() {

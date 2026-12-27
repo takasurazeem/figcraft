@@ -18,6 +18,13 @@ const MAX_RUNS: usize = 10_000;
 /// rewritten in full, even where later runs overwrite it).
 const MAX_RUN_WORK: usize = 16 * MAX_CHARS;
 
+/// The four numbers of a rectangle written as `{{x, y}, {width, height}}`.
+pub(super) fn numbers(rect: &str) -> Option<[f64; 4]> {
+    let mut all = rect.split(['{', '}', ',']).map(str::trim).filter(|p| !p.is_empty()).map(str::parse::<f64>);
+    let mut next = || all.next()?.ok().filter(|n| n.is_finite());
+    Some([next()?, next()?, next()?, next()?])
+}
+
 /// Fill `node` (a TEXT node) from text layer `l`.
 pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
     let a = l.get("attributedString");
@@ -50,6 +57,9 @@ pub(crate) fn node(cx: &mut Cx, l: &Value, node: &mut JsonMap<String, Value>) {
     }
     let mut fills = None;
     if let Some(m) = style.as_object_mut() {
+        if let Some([x, y, w, h]) = l.get("glyphBounds").and_then(Value::as_str).and_then(numbers) {
+            m.insert("textInk".into(), json!([x, y, x + w, y + h]));
+        }
         fills = m.remove("fills");
         // Paragraph settings are the first run's.
         let paragraph = runs.first().and_then(|r| r.get("attributes")).or(fallback).and_then(|a| a.get("paragraphStyle"));

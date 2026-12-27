@@ -729,6 +729,10 @@ pub struct TextData {
     /// import).
     #[serde(skip_serializing_if = "crate::node::is_default")]
     pub outlined: TextOutlined,
+    /// Where a [`Self::system_text`]'s letters lay in its box when its file was saved (left, top, right, bottom; set by the
+    /// `.sketch` import): its app shows what of the letters lies there or in the box.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_ink: Option<[f64; 4]>,
 }
 
 /// How a text's letters are drawn as the outlines they are, wherever those fall between pixels.
@@ -843,7 +847,7 @@ impl TextData {
         let clear = |s: &mut TextStyle| {
             (s.fills, s.link, s.mention, s.style_id, s.decoration, s.decoration_look) = (None, None, None, None, TextDecoration::None, None);
         };
-        let mut t = TextData { saved_breaks: None, saved_size: None, ..self.clone() };
+        let mut t = TextData { saved_breaks: None, saved_size: None, saved_ink: None, ..self.clone() };
         if !vertical {
             (t.align_v, t.paragraph_spacing, t.list_spacing, t.leading_trim, t.max_lines) = Default::default();
         }

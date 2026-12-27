@@ -40,6 +40,17 @@ pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonM
             node.insert("blendMode".into(), json!(b));
         }
     }
+    // Glass casts its layer's shadows also where no fill shows: from the outline a fill would have.
+    let shows = |list: &str, ty: Option<&str>| {
+        let on = |v: &Value| v.get("visible").and_then(Value::as_bool) != Some(false);
+        let is = |v: &Value| ty.is_none_or(|ty| v.get("type").and_then(Value::as_str) == Some(ty));
+        node.get(list).and_then(Value::as_array).is_some_and(|l| l.iter().any(|v| on(v) && is(v)))
+    };
+    let outlined = !matches!(node.get("type").and_then(Value::as_str), Some("TEXT" | "GROUP"));
+    if outlined && shows("effects", Some("GLASS")) && shows("effects", Some("DROP_SHADOW")) && !shows("fills", None) {
+        let unseen = json!([{"type": "SOLID", "color": {"r": 1, "g": 1, "b": 1, "a": 1}, "opacity": 0, "showInExport": false}]);
+        node.insert("fills".into(), unseen);
+    }
     // A layer that fades is a group of its own: nothing in it blends with what lies under it.
     let fades = node.get("opacity").and_then(Value::as_f64).is_some_and(|o| o < 1.0);
     if fades && node.get("blendMode").and_then(Value::as_str).is_none_or(|b| b == "PASS_THROUGH") {

@@ -282,3 +282,59 @@ fn an_instance_without_fills_hides_its_shadow() {
     assert_eq!(edge(true), (255, 0));
     assert_eq!(edge(false).0, 255);
 }
+
+/// Inner shadows in blend modes of their own reach what lies under a shape without a fill.
+#[test]
+fn inner_shadows_of_a_shape_without_a_fill_blend() {
+    let at = |blend| {
+        let mut d = Document::new("bare");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let grey = Color::new(0.4, 0.4, 0.4, 1.0);
+        for (name, fills) in [("Under", vec![Paint::solid(grey)]), ("Shape", vec![])] {
+            let id = d.create(page, NodeKind::Rectangle, name, 0.0, 0.0, 30.0, 30.0).unwrap();
+            d.get_mut(id).unwrap().fills = fills;
+            if name == "Shape" {
+                let s = Shadow { color: grey, offset: (0.0, 10.0), radius: 0.0, spread: 0.0, blend, ..Shadow::default() };
+                d.get_mut(id).unwrap().effects = vec![Effect { kind: EffectKind::InnerShadow(s), visible: true }];
+            }
+        }
+        let opts = Options { lod: false, ..Default::default() };
+        render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 30, height: 30 }, &opts).unwrap().pixel(15, 5).unwrap().red()
+    };
+    assert_eq!((at(figcraft_color::BlendMode::Normal), at(figcraft_color::BlendMode::PlusLighter)), (102, 204));
+}
+
+/// An instance without its symbol's fills lies over its shadows as one picture: where its edge covers half a pixel, half of
+/// what its glass and inner shadows come to shows, however strong those are.
+#[test]
+fn an_instance_without_fills_is_cut_once() {
+    let mut d = Document::new("once");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let id = d.create(page, NodeKind::Frame, "Frame", 10.5, 10.0, 30.0, 30.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.kind = NodeKind::Instance { component: id, props: Default::default() };
+    n.fills = vec![Paint { opacity: 0.0, ..Paint::solid(Color::WHITE) }];
+    let light = |x: f64| Shadow {
+        color: Color::WHITE,
+        offset: (x, 0.0),
+        radius: 0.0,
+        spread: 0.0,
+        blend: figcraft_color::BlendMode::PlusLighter,
+        ..Shadow::default()
+    };
+    let glass = figcraft_doc::Glass { pull: true, light_intensity: 0.0, ..figcraft_doc::Glass::default() };
+    // Far off: only what the layer itself comes to counts at its left side.
+    let cast = Shadow { color: Color::BLACK, offset: (25.0, 0.0), radius: 0.0, spread: 0.0, from_outline: true, ..Shadow::default() };
+    let effects = [EffectKind::DropShadow(cast), EffectKind::Glass(glass), EffectKind::InnerShadow(light(3.0)), EffectKind::InnerShadow(light(4.0))];
+    n.effects = effects.map(|kind| Effect { kind, visible: true }).to_vec();
+    let opts = Options { background: Some(Color::TRANSPARENT), lod: false, ..Default::default() };
+    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 80, height: 50 }, &opts).unwrap();
+    let side = pix.pixel(10, 25).unwrap().alpha();
+    assert!(side.abs_diff(128) <= 2 && pix.pixel(12, 25).unwrap().alpha() == 255, "{side}");
+}

@@ -385,13 +385,18 @@ impl<'a> Caster<'a> {
             solid,
             opacity: n.opacity.clamp(0.0, 1.0),
             translucent,
-            unfilled: system && matches!(n.kind, NodeKind::Instance { .. }) && n.fills.iter().all(|f| !f.visible || f.opacity <= 0.0),
+            unfilled: system && unfilled(n),
             blends: blends_alone(n),
             system,
             on: None,
             half: false,
         }
     }
+}
+
+/// Whether `n` is a symbol's instance without the symbol's fills.
+pub(crate) fn unfilled(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Instance { .. }) && n.fills.iter().all(|f| !f.visible || f.opacity <= 0.0)
 }
 
 /// Whether a fill of `n` blends by a mode of its own, and `n` is no glass: the system then colours its shadows whole

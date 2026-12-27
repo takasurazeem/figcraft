@@ -56,8 +56,9 @@ pub struct Half {
 }
 
 /// What lies under layer `id`, whose box starts at `corner` on the image, in the part `seen` of the image, drawn at
-/// half the size: the larger pixels count from the corner. `None` where the render can't draw it again.
-pub(crate) fn beneath(ctx: &Ctx, id: NodeId, corner: (f64, f64), seen: Rect) -> Option<Half> {
+/// half the size: the larger pixels count from the corner. `ends`: whether the box itself ends at the right and at the bottom of
+/// `seen`, not a clip. `None` where the render can't draw it again.
+pub(crate) fn beneath(ctx: &Ctx, id: NodeId, corner: (f64, f64), seen: Rect, ends: (bool, bool)) -> Option<Half> {
     let export = ctx.export.filter(|_| ctx.until.is_none() && ctx.system_edges)?;
     if !(corner.0.is_finite() && corner.1.is_finite() && seen.width() >= 2.0 && seen.height() >= 2.0) {
         return None;
@@ -94,13 +95,14 @@ pub(crate) fn beneath(ctx: &Ctx, id: NodeId, corner: (f64, f64), seen: Rect) -> 
     if round > 0 {
         pix = pix.clone_rect(tiny_skia::IntRect::from_xywh(left as i32, top as i32, w, h)?)?;
     }
-    // A larger pixel that is only partly seen is as the last whole one.
+    // A larger pixel that a clip shows only a part of is as the last whole one; the box's last one counts as it is.
+    let last = |v: f64, own: bool| if own { (v - 0.01).ceil() } else { (v + 0.01).floor() };
     let whole = |v: f64, start: f64| (v - start) / 2.0;
     let inside = Rect::new(
         (whole(seen.x0, start.0) - 0.01).ceil(),
         (whole(seen.y0, start.1) - 0.01).ceil(),
-        (whole(seen.x1, start.0) + 0.01).floor(),
-        (whole(seen.y1, start.1) + 0.01).floor(),
+        last(whole(seen.x1, start.0), ends.0),
+        last(whole(seen.y1, start.1), ends.1),
     );
     crate::backdrop::extend_from(&mut pix, inside);
     Some(Half { pix, at: (start.0.round() as i64, start.1.round() as i64) })
@@ -166,6 +168,21 @@ pub(crate) fn soften_half(p: &mut Pixmap, sigma: f64, then: impl Fn([f32; 4]) ->
 /// [`soften`] for a layer, past whose pixels lies nothing.
 pub(crate) fn soften_alone(p: &mut Pixmap, sigma: f64) {
     blurred(p, sigma, (false, false), |px| px);
+}
+
+/// [`soften`] without its last step: the numbers between the levels.
+pub(crate) fn softened(p: &Pixmap, sigma: f64) -> Vec<[f32; 4]> {
+    let whole = || p.data().as_chunks::<4>().0.iter().map(|px| px.map(f32::from)).collect();
+    if !(sigma.is_finite() && sigma > 0.1) {
+        return whole();
+    }
+    let loss = loss(sigma);
+    let mut soft = fx::gaussian_floats(p, sigma.min(fx::MAX_SIGMA), REACH, true);
+    if soft.len() != p.pixels().len() {
+        return whole();
+    }
+    soft.iter_mut().for_each(|v| *v = v.map(|c| c - loss * step(c)));
+    soft
 }
 
 fn blurred(p: &mut Pixmap, sigma: f64, (goes_on, half): (bool, bool), then: impl Fn([f32; 4]) -> [f32; 4] + Sync + Send) {
