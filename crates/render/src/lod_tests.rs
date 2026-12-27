@@ -171,6 +171,8 @@ fn exports_never_use_lod() {
     let ctx = crate::draw::Ctx {
         cut: None,
         fade: None,
+        export: None,
+        until: None,
         doc: &d,
         scale,
         outline_mode: false,

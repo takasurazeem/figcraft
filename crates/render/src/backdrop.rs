@@ -17,7 +17,7 @@ use crate::shadow::{Outline, spread_alpha};
 
 /// Deepest ancestry walked (the renderer's nesting limit).
 const MAX_DEPTH: usize = 256;
-use crate::{View, fx, glass};
+use crate::{View, fx, glass, system_backdrop};
 
 /// The layer and backdrop geometry shared by backdrop effects.
 #[derive(Clone, Copy)]
@@ -40,6 +40,10 @@ pub struct EffectFrame<'a> {
     /// What a background blur takes in, in layer pixels, if not all of `back`: the pixels at the
     /// edges of it go on past them ([`seen`]).
     pub seen: Option<Rect>,
+    /// To the level, as the system's graphics export it, not for the canvas.
+    pub exact: bool,
+    /// What lies under the layer at half the size, for a wide background blur.
+    pub half: Option<&'a crate::system_backdrop::Half>,
 }
 
 /// One isolated surface of a render, and how it will be composited onto the surface below.
@@ -236,23 +240,40 @@ pub fn pad(n: &Node, scale: f64) -> u32 {
 /// from `back`: its backdrop around the layer, `pad` pixels more each way. `shape` maps through
 /// `xf` (local → layer pixels) at `scale` device pixels per unit. `None` when nothing shows.
 pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, half } = frame;
     let pad_i = i32::try_from(pad).ok()?;
     let mut out: Option<Pixmap> = None;
     let mut cov: Option<Pixmap> = None;
     for e in n.effects.iter().filter(|e| e.visible) {
         let layer = match &e.kind {
             EffectKind::BackgroundBlur(blur) if blur.max_radius() > 0.0 || saturates(e) => {
+                let sigma = blur.sanitized().radius / 2.0 * scale;
+                let colour = blur.sanitized().saturation as f32;
+                let rich = move |px| if (colour - 1.0).abs() < 1e-3 { px } else { fx::saturated(px, colour, fx::REC_709) };
+                if let Some(half) = half.filter(|_| !blur.is_progressive() && sigma >= system_backdrop::HALVED_FROM) {
+                    let mut soft = system_backdrop::Half { pix: half.pix.clone(), at: half.at };
+                    system_backdrop::soften_half(&mut soft.pix, sigma / 2.0, rich);
+                    let mut l = system_backdrop::doubled(&soft, (w, h))?;
+                    if !uncut {
+                        fx::mask_by(&mut l, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h, true)?, false);
+                    }
+                    on_top(&mut out, l);
+                    continue;
+                }
+                let exact = exact && !blur.is_progressive() && sigma < system_backdrop::HALVED_FROM;
                 let mut b = back.clone();
                 if let Some(r) = seen {
                     extend_from(&mut b, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
                 }
                 let at = Affine::translate((f64::from(pad), f64::from(pad))) * xf;
                 match seen.filter(|_| !blur.is_progressive()) {
-                    Some(_) => fx::system_blur(&mut b, blur.sanitized().radius / 2.0 * scale, corner(shape, xf), pad),
-                    None => crate::blur::apply(&mut b, blur, (n.width, n.height), at, scale, false),
+                    Some(_) if exact => system_backdrop::soften(&mut b, sigma, rich),
+                    Some(_) => fx::system_blur(&mut b, sigma, corner(shape, xf), pad),
+                    None => crate::blur::apply(&mut b, blur, (n.width, n.height), at, scale, (false, false)),
                 }
-                fx::saturate(&mut b, blur.sanitized().saturation as f32, fx::REC_709);
+                if !exact {
+                    fx::saturate(&mut b, colour, fx::REC_709);
+                }
                 let mut l = Pixmap::new(w, h)?;
                 let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
                 l.draw_pixmap(-pad_i, -pad_i, b.as_ref(), &copy, Transform::identity(), None);
@@ -267,12 +288,24 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
             EffectKind::Glass(g) => glass::glass(g, frame, glass::RoundedRect::of(n))?,
             _ => continue,
         };
-        match out.as_mut() {
-            Some(o) => o.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None),
-            None => out = Some(layer),
-        }
+        on_top(&mut out, layer);
     }
     out
+}
+
+/// `layer` over what `out` holds.
+fn on_top(out: &mut Option<Pixmap>, layer: Pixmap) {
+    match out.as_mut() {
+        Some(o) => o.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None),
+        None => *out = Some(layer),
+    }
+}
+
+/// Whether `n` has a background blur wide enough at `scale` to work at half the size where the system draws it.
+pub(crate) fn blurs_at_half(n: &Node, scale: f64) -> bool {
+    n.effects.iter().any(|e| {
+        e.visible && matches!(&e.kind, EffectKind::BackgroundBlur(b) if !b.is_progressive() && b.sanitized().radius / 2.0 * scale >= system_backdrop::HALVED_FROM)
+    })
 }
 
 /// Hide node `id` and everything painted after it (later siblings up its ancestry, the later
@@ -374,6 +407,8 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
             scale: view.scale,
             uncut: false,
             seen: doc.system_drawing(id).then(|| seen(self::seen(&shape, xf))),
+            exact: doc.system_drawing(id),
+            half: None,
         },
     )
 }
@@ -406,7 +441,7 @@ pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: 
     // The layer's top-left pixel is `pad` pixels into what lies beneath.
     let at = i32::try_from(pad).ok()?;
     let under = Under::new(&back, (at, at), None);
-    crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(&under), (in_mask, true));
+    crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), (Some(&under), None), (in_mask, true));
     Some(pix)
 }
 

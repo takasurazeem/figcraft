@@ -367,6 +367,8 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
     let ctx = figcraft_render::draw::Ctx {
         cut: None,
         fade: None,
+        export: None,
+        until: None,
         doc: scene,
         scale: view.scale,
         outline_mode: false,

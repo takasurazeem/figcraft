@@ -31,6 +31,7 @@ pub mod shader;
 mod shading;
 pub mod shadow;
 mod steps;
+mod system_backdrop;
 mod system_curves;
 mod system_path;
 mod system_picture;
@@ -377,6 +378,8 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         system_edges: false,
         whole: false,
         bounds: &bounds,
+        export: None,
+        until: None,
     }
     .on_page_of(page);
     let xf = view.transform();
@@ -395,7 +398,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
 /// Render several nodes (in z-order) into an existing pixmap through `view`.
 /// Letters are as designed, as the vectors these pixels go with have them.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
-    nodes_into(doc, ids, view, pix, Live::default(), None, (false, true));
+    nodes_into(doc, ids, view, pix, Live::default(), (None, None), (false, true));
 }
 
 /// [`render_nodes_into`] `live.time` seconds into animated GIFs, with code shaders reading `live`.
@@ -407,7 +410,7 @@ fn nodes_into(
     view: &View,
     pix: &mut Pixmap,
     live: Live,
-    under: Option<&backdrop::Under>,
+    (under, export): (Option<&backdrop::Under>, Option<&system_backdrop::Export>),
     (masking, designed): (bool, bool),
 ) {
     let bounds = draw::Bounds::default();
@@ -435,6 +438,8 @@ fn nodes_into(
         system_edges: false,
         whole: true,
         bounds: &bounds,
+        export,
+        until: None,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
     let depth = draw::layer_depth();
@@ -444,7 +449,7 @@ fn nodes_into(
 }
 
 /// The page transform of layer `id`'s parent.
-fn parent_transform(doc: &Document, id: NodeId) -> Affine {
+pub(crate) fn parent_transform(doc: &Document, id: NodeId) -> Affine {
     doc.node(id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY)
 }
 
@@ -477,7 +482,7 @@ pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone, in_mask
         }
     }
     let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
-    nodes_into(&tmp, &[id], view, &mut pix, Live::default(), None, (in_mask, how == Alone::Plain));
+    nodes_into(&tmp, &[id], view, &mut pix, Live::default(), (None, None), (in_mask, how == Alone::Plain));
     Some(pix)
 }
 
@@ -656,12 +661,17 @@ fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>
                 width: view.width.saturating_add(m.unsigned_abs() * 2),
                 height: view.height.saturating_add(m.unsigned_abs() * 2),
             };
-            backdrop::render_beneath(doc, layers, *first, &around).map(|back| (back, m))
+            backdrop::render_beneath(doc, layers, *first, &around).map(|back| (back, m, around, layers))
         }
         _ => None,
     };
-    let under = beneath.as_ref().map(|(back, m)| backdrop::Under::new(back, (*m, *m), None));
-    nodes_into(doc, ids, &view, &mut pix, live, under.as_ref(), (false, false));
+    let under = beneath.as_ref().map(|(back, m, ..)| backdrop::Under::new(back, (*m, *m), None));
+    let export = match (&beneath, over) {
+        // Drawn elsewhere than it lies, it can't be drawn again with what is under it.
+        (Some((_, _, around, layers)), Some((_, by))) => (by == (0.0, 0.0)).then_some(system_backdrop::Export { ids: layers, view: around }),
+        _ => Some(system_backdrop::Export { ids, view: &view }),
+    };
+    nodes_into(doc, ids, &view, &mut pix, live, (under.as_ref(), export.as_ref()), (false, false));
     Some(pix)
 }
 
@@ -904,6 +914,8 @@ mod large_doc_bench_tests;
 #[cfg(test)]
 mod large_image_tests;
 #[cfg(test)]
+mod levels_tests;
+#[cfg(test)]
 mod lod_tests;
 #[cfg(test)]
 mod magnified_image_tests;
@@ -947,6 +959,8 @@ mod spread_tests;
 mod stroke_fringe_tests;
 #[cfg(test)]
 mod stroke_reach_tests;
+#[cfg(test)]
+mod system_backdrop_tests;
 #[cfg(test)]
 mod system_blur_tests;
 #[cfg(test)]

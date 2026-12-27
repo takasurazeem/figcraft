@@ -66,6 +66,8 @@ pub fn cell_pixmap(
     let ctx = Ctx {
         cut: None,
         fade: None,
+        export: None,
+        until: None,
         doc,
         scale: kx.max(ky) * cell.scale,
         outline_mode: false,

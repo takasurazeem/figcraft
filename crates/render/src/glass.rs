@@ -924,11 +924,20 @@ fn brighten(p: &mut Pixmap, by: f32) {
 
 /// `back`, the backdrop, as seen through glass `g` before its lens moves it: frosted, brightened and
 /// made more or less colourful. `seen`: what the frost takes in, see [`EffectFrame::seen`].
-fn through(g: &Glass, back: &Pixmap, pad: u32, scale: f64, seen: Option<figcraft_geom::kurbo::Rect>, corner: (f64, f64)) -> Pixmap {
+fn through(g: &Glass, back: &Pixmap, pad: u32, scale: f64, seen: Option<figcraft_geom::kurbo::Rect>, corner: (f64, f64), exact: bool) -> Pixmap {
     let mut frosted = back.clone();
     let sigma = g.frost / 2.0 * scale;
     if let Some(r) = seen {
         crate::backdrop::extend_from(&mut frosted, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
+        if exact {
+            // The colours are still numbers of 16 bits then, not whole levels.
+            let (by, colour) = (g.brightness as f32, g.saturation as f32);
+            crate::system_backdrop::soften(&mut frosted, sigma, move |[r, g, b, a]| {
+                let [r, g, b] = [r, g, b].map(|c| (c + by * 255.0).clamp(0.0, a));
+                fx::saturated([r, g, b, a], colour, fx::REC_601)
+            });
+            return frosted;
+        }
         fx::system_blur(&mut frosted, sigma, corner, pad);
     } else {
         fx::blur(&mut frosted, sigma);
@@ -1017,14 +1026,14 @@ impl Light {
 /// each way by how far out it is of the half size, and by how much of the outline's blur
 /// (`depth`) is missing there.
 fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, .. } = frame;
     let sigma = (g.depth * scale).clamp(0.05, 200.0);
     let m = (3.5 * sigma).ceil() as u32 + 1;
     let shapes = std::slice::from_ref(shape);
     let cut = spread_alpha(shapes, 0.0, xf, w, h, true)?;
     let lens = spread_alpha(shapes, -PULL_INSET, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m, true)?;
     let soft = soft_coverage(&lens, sigma, m as usize, w as usize, h as usize);
-    let frosted = through(g, back, pad, scale, seen, crate::backdrop::corner(shape, xf));
+    let frosted = through(g, back, pad, scale, seen, crate::backdrop::corner(shape, xf), exact);
     let bounds = shape.0.bounding_box();
     let (centre, half) = (bounds.center(), (bounds.width() / 2.0, bounds.height() / 2.0));
     if !(xf.determinant().abs() > 1e-12 && half.0 > 0.0 && half.1 > 0.0) {
@@ -1073,7 +1082,7 @@ fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
 /// `back`, its backdrop padded by `pad` pixels each way, at `scale` device pixels per unit. `rect`:
 /// the rounded rectangle the shape is, when it is one, so its fields are worked out in closed form.
 pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, .. } = frame;
     let g = g.sanitized();
     if g.pull {
         return pulled(&g, frame);
@@ -1102,7 +1111,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
             Geometry::Fields(fields, shift)
         }
     };
-    let frosted = through(&g, back, pad, scale, seen, crate::backdrop::corner(shape, xf));
+    let frosted = through(&g, back, pad, scale, seen, crate::backdrop::corner(shape, xf), exact);
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
     // The centre of the layer's bounds in its own frame (see `own_frame`), which `splay` bends away

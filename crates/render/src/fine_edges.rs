@@ -372,7 +372,6 @@ mod tests {
             BlendMode::Overlay,
             BlendMode::Darken,
             BlendMode::Lighten,
-            BlendMode::ColorDodge,
             BlendMode::ColorBurn,
             BlendMode::HardLight,
             BlendMode::SoftLight,
@@ -394,6 +393,19 @@ mod tests {
                 assert!((edge - want).abs() <= 1.5 + (all - under).abs() * 0.04, "{blend_mode:?}: {edge}, not {want} ({under} to {all})");
             }
         }
+    }
+
+    /// Dodge alone doesn't: it lightens until a pixel is white, so its edge is lighter than that. These are the pixels
+    /// Core Graphics draws where a side covers three tenths.
+    #[test]
+    fn an_edge_dodges_as_the_system_does() {
+        let mut pix = Pixmap::new(20, 20).unwrap();
+        pix.fill(tiny_skia::Color::from_rgba8(180, 120, 60, 255));
+        let mut paint = Paint { blend_mode: tiny_skia::BlendMode::ColorDodge, ..black() };
+        paint.set_color_rgba8(90, 200, 240, 255);
+        fill(&mut pix, &slab(4.0, 10.3), &paint, FillRule::Winding, Transform::identity(), true);
+        let at = |x: u32| pix.pixel(x, 10).map(|p| [p.red(), p.green(), p.blue()]).unwrap();
+        assert_eq!([at(7), at(10), at(15)], [[255, 255, 255], [210, 254, 255], [180, 120, 60]]);
     }
 
     /// Wherever a render is cut, the same path draws the same pixels.

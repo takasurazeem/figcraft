@@ -175,7 +175,7 @@ fn transpose<T: Copy + Send + Sync>(src: &[T], dst: &mut [T], w: usize, h: usize
 /// pixels a side), so wider blurs look the same (everything averages out to nothing). The box
 /// passes cost the same at any radius, so the documented blur radii (up to 10,000 units) draw
 /// in full at any zoom.
-pub const MAX_SIGMA: f64 = 1_000_000.0;
+pub(crate) const MAX_SIGMA: f64 = 1_000_000.0;
 
 /// Gaussian-like blur of the whole pixmap with standard deviation `sigma` (pixels): three box
 /// passes along the rows, then three down the columns (as rows of the transposed pixmap).
@@ -199,6 +199,14 @@ pub fn blur(p: &mut Pixmap, sigma: f64) {
 pub(crate) const REC_601: [f32; 3] = [0.299, 0.587, 0.114];
 pub(crate) const REC_709: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
+/// `px` (premultiplied) moved away from its grey (by `luma`) by `s`: see [`saturate`].
+pub(crate) fn saturated([r, g, b, a]: [f32; 4], s: f32, luma: [f32; 3]) -> [f32; 4] {
+    let grey = luma[0] * r + luma[1] * g + luma[2] * b;
+    // Premultiplied: a channel is at most its alpha.
+    let [r, g, b] = [r, g, b].map(|c| (grey + s * (c - grey)).clamp(0.0, a));
+    [r, g, b, a]
+}
+
 /// Moves each colour away from its grey (by `luma`) by `s`: 1 leaves it, 0 is that grey. Alpha
 /// stays, and no channel leaves its range.
 pub(crate) fn saturate(p: &mut Pixmap, s: f32, luma: [f32; 3]) {
@@ -208,11 +216,7 @@ pub(crate) fn saturate(p: &mut Pixmap, s: f32, luma: [f32; 3]) {
     let w = p.width() as usize;
     rows_mut(p.data_mut(), w, |_, rows| {
         for px in rows.as_chunks_mut::<4>().0 {
-            let [r, g, b, a] = px.map(f32::from);
-            let grey = luma[0] * r + luma[1] * g + luma[2] * b;
-            // Premultiplied: a channel is at most its alpha.
-            let [r, g, b] = [r, g, b].map(|c| (grey + s * (c - grey)).round().clamp(0.0, a) as u8);
-            *px = [r, g, b, px[3]];
+            *px = saturated(px.map(f32::from), s, luma).map(|v| v.round() as u8);
         }
     });
 }
@@ -313,8 +317,16 @@ pub(crate) fn gaussian(p: &mut Pixmap, sigma: f64) {
     if !(sigma.is_finite() && sigma > 0.0) {
         return;
     }
-    let sigma = sigma.min(MAX_SIGMA);
-    let reach = (sigma * 3.0).ceil() as usize;
+    let soft = gaussian_floats(p, sigma.min(MAX_SIGMA), 3.0, false);
+    for (to, from) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&soft) {
+        *to = from.map(|v| v.round().clamp(0.0, 255.0) as u8);
+    }
+}
+
+/// [`gaussian`] before it is rounded, cut off at `cut` deviations; past the edges lies nothing, or what is at them
+/// (`goes_on`).
+pub(crate) fn gaussian_floats(p: &Pixmap, sigma: f64, cut: f64, goes_on: bool) -> Vec<[f32; 4]> {
+    let reach = (sigma * cut).ceil() as usize;
     let below = |x: f64| normal(x / sigma);
     let weights: Vec<f32> = (0..=2 * reach).map(|i| i as f64 - reach as f64).map(|x| (below(x + 0.5) - below(x - 0.5)) as f32).collect();
     // What the cut leaves out counts too: a plain colour stays as it is.
@@ -326,6 +338,10 @@ pub(crate) fn gaussian(p: &mut Pixmap, sigma: f64) {
             let mut wide = vec![[0.0_f32; 4]; w + 2 * reach];
             for (s, d) in s.chunks(w).zip(d.chunks_mut(w)) {
                 wide.iter_mut().skip(reach).zip(s).for_each(|(to, from)| *to = *from);
+                if let (true, Some(first), Some(last)) = (goes_on, s.first(), s.last()) {
+                    wide.iter_mut().take(reach).for_each(|v| *v = *first);
+                    wide.iter_mut().skip(reach + w).for_each(|v| *v = *last);
+                }
                 for (under, out) in wide.windows(weights.len()).zip(d) {
                     let mut at = [0.0_f32; 4];
                     for (px, k) in under.iter().zip(&weights) {
@@ -342,9 +358,7 @@ pub(crate) fn gaussian(p: &mut Pixmap, sigma: f64) {
     transpose(&b, &mut a, w, h);
     rows(&a, &mut b, h);
     transpose(&b, &mut a, h, w);
-    for (to, from) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&a) {
-        *to = from.map(|v| v.round().clamp(0.0, 255.0) as u8);
-    }
+    a
 }
 
 /// The normal distribution's share below `x` (to seven digits: Abramowitz and Stegun, 7.1.26).
@@ -373,10 +387,14 @@ pub(crate) fn keep_within(p: &mut Pixmap, area: figcraft_geom::Rect) {
 /// Core Graphics' own shadows are): its radius in pixels, and the width of the box they
 /// average it over three times each way, a pixel at either end counting in part. Measured on the
 /// edges of black shadows in such exports; between two radii, and past the last, the width goes on in a line.
-const SHADOW_BOXES: [(f64, f64); 27] = [
-    (0.0, 1.3),
+const SHADOW_BOXES: [(f64, f64); 34] = [
+    (0.0, 1.295),
+    (0.2, 1.297),
+    (0.25, 1.2985),
+    (0.3, 1.3005),
     (0.5, 1.319),
     (1.0, 1.377),
+    (1.5, 1.466),
     (2.0, 1.6),
     (3.0, 64.0 / 31.0),
     (4.0, 3.068),
@@ -391,10 +409,13 @@ const SHADOW_BOXES: [(f64, f64); 27] = [
     (10.5, 10.311),
     (11.0, 10.78),
     (12.0, 11.573),
+    (13.0, 12.395),
     (14.0, 13.27),
+    (15.0, 14.0605),
     (16.0, 14.964),
     (20.0, 18.246),
     (24.0, 21.579),
+    (25.0, 23.118),
     (30.0, 26.584),
     (40.0, 34.917),
     (46.0, 39.884),
@@ -421,16 +442,6 @@ pub(crate) fn shadow_box(radius: f64) -> f64 {
     let on = |[(from, low), (to, high)]: [(f64, f64); 2]| low + (high - low) * (radius - from) / (to - from);
     let steps = SHADOW_BOXES.array_windows::<2>();
     steps.clone().find(|w| radius < w[1].0).or(steps.last()).map_or(1.0, |w| on(*w))
-}
-
-/// Blur a shadow of `radius` pixels: [`blur`] at half the radius, or as the `system`'s own graphics
-/// blur one (see [`SHADOW_BOXES`]).
-pub fn blur_shadow(p: &mut Pixmap, radius: f64, system: bool) {
-    if system && radius.is_finite() && radius > 0.0 {
-        part_box_blur(p, shadow_box(radius.min(2.0 * MAX_SIGMA)));
-    } else {
-        blur(p, radius / 2.0);
-    }
 }
 
 /// Three box passes along the rows, then three down the columns, by a box `width` pixels wide whose
@@ -589,23 +600,46 @@ pub fn morph(p: &mut Pixmap, r: i32) {
     }
 }
 
+/// How the colour of a shadow becomes whole levels where the system's graphics draw it. Measured on exports of an
+/// app that draws with them, colour by colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shade {
+    /// Not blurred: premultiplied, to the nearest level.
+    Sharp,
+    /// A blurred drop shadow's: premultiplied, cut to a level.
+    Drop,
+    /// A blurred inner shadow's: as a drop shadow's, of a colour that has been to linear light and back ([`SHORT`]).
+    Inner,
+}
+
+/// The levels (of 256) that come back from linear light a hair short, by Core Graphics' public conversion: cut, they
+/// are the level below.
+const SHORT: [u64; 4] = [0xb1fe_45d5_71b2_fa48, 0xb07d_68e7_3582_ecea, 0x28a0_0000_24a0_a020, 0x2282_2800_0000_0200];
+
 /// Replace every pixel with `color` (non-premultiplied RGBA 0..1) at the pixel's alpha × color alpha
-/// (`system`: rounded as the system's graphics do, see [`tints`]).
-pub fn tint(p: &mut Pixmap, color: [f32; 4], system: bool) {
-    let tints = tints(color, system);
+/// (`shade`: as the system's graphics do, see [`tints`]).
+pub fn tint(p: &mut Pixmap, color: [f32; 4], shade: Option<Shade>) {
+    let tints = tints(color, shade);
     for px in p.data_mut().as_chunks_mut::<4>().0 {
         *px = tints.get(usize::from(px[3])).copied().unwrap_or_default();
     }
 }
 
 /// What [`tint`] makes of each alpha: the premultiplied pixel of `color` at that coverage. An app
-/// that draws with the `system`'s graphics exports the colour premultiplied and cut to whole levels
-/// first, which then take their share to the nearest one (measured on such exports).
-pub fn tints(color: [f32; 4], system: bool) -> [[u8; 4]; 256] {
+/// that draws with the system's graphics exports the colour in whole levels first, by its `shade`; they then take
+/// their share to the nearest one.
+pub fn tints(color: [f32; 4], shade: Option<Shade>) -> [[u8; 4]; 256] {
     let [r, g, b, a] = color;
-    if system {
-        // A hair more: a whole level is one however it was worked out.
-        let level = |c: f32| (f64::from(c) * f64::from(a) * 255.0 + 1e-3).clamp(0.0, 255.0) as u8;
+    if let Some(shade) = shade {
+        let level = |c: f32| {
+            let (whole, near) = (f64::from(c) * 255.0, (c * 255.0).round() as usize);
+            let short = shade == Shade::Inner
+                && (whole - near as f64).abs() < 1e-3
+                && SHORT.get(near / 64).is_some_and(|levels| levels >> (near % 64) & 1 == 1);
+            // A hair more: a whole level is one however it was worked out, and so is a half.
+            let v = (if short { whole - 0.01 } else { whole }) * f64::from(a) + if shade == Shade::Sharp { 0.5 + 1e-4 } else { 1e-3 };
+            v.clamp(0.0, 255.0) as u8
+        };
         return crate::levels::shares([level(r), level(g), level(b), level(1.0)]);
     }
     let mut out = [[0u8; 4]; 256];
@@ -764,32 +798,14 @@ pub fn plus_lighter(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32
     plus(dst, at, src, opacity, Plus::Lighter);
 }
 
-/// [`plus_lighter`] as Core Graphics documents its own (`R = MIN(1, S + D)`, colours and alpha
-/// alike): the alphas add up too, so over a translucent backdrop the sum is brighter and more
-/// opaque.
-pub fn plus_lighter_adding_alpha(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32) {
-    plus(dst, at, src, opacity, Plus::LighterAddingAlpha);
-}
-
-/// [`plus_darker`] as Core Graphics draws its own (`R = MAX(0, 1 - ((1 - D) + (1 - S)))`): what
-/// source and backdrop each take away from white adds up, and so do the alphas, premultiplied. A
-/// translucent source, the soft edge of a letter say, darkens by all it takes away, not by the
-/// share its alpha has of the finished blend. Checked on renders of a snippet of our own.
-pub fn plus_darker_adding_alpha(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32) {
-    plus(dst, at, src, opacity, Plus::DarkerAddingAlpha);
-}
-
 /// The blends [`plus`] draws.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Plus {
     Darker,
-    DarkerAddingAlpha,
     Lighter,
-    LighterAddingAlpha,
 }
 
-/// Linear dodge (see [`plus_lighter`] and [`plus_lighter_adding_alpha`]) or burn (see
-/// [`plus_darker_adding_alpha`], else the general formula, premultiplied: `cs (1 - ab) + cb (1 - as) + as ab B(Cb, Cs)`).
+/// Linear dodge (see [`plus_lighter`]) or burn (the general formula, premultiplied: `cs (1 - ab) + cb (1 - as) + as ab B(Cb, Cs)`).
 fn plus(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, kind: Plus) {
     let o = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
     overlap_rows(dst, at, src, |dp, sp, _, _| {
@@ -800,16 +816,12 @@ fn plus(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, kind: Plus
                 continue;
             }
             let da = f(d[3]);
-            let alpha = match kind {
-                Plus::LighterAddingAlpha | Plus::DarkerAddingAlpha => (sa + da).min(1.0),
-                Plus::Lighter | Plus::Darker => (sa + da - sa * da).clamp(0.0, 1.0),
-            };
+            let alpha = (sa + da - sa * da).clamp(0.0, 1.0);
             for c in 0..3 {
                 let (sc, dc) = (f(s[c]) * o, f(d[c]));
                 let v = match kind {
                     Plus::Darker => sc * (1.0 - da) + dc * (1.0 - sa) + (sa * dc + da * sc - sa * da).max(0.0),
-                    Plus::DarkerAddingAlpha => alpha - (da - dc) - (sa - sc),
-                    Plus::Lighter | Plus::LighterAddingAlpha => (sc + dc).min(alpha),
+                    Plus::Lighter => (sc + dc).min(alpha),
                 };
                 d[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             }

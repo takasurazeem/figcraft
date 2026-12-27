@@ -322,3 +322,33 @@ fn tiles_are_whole_pixels_wide() {
     assert!(reds.chunks(2).all(|two| two == &reds[..2]), "{reds:?}");
     assert!(reds[0] < reds[1], "{reds:?}");
 }
+
+/// A picture made from a drawing is scaled from the drawing's own size in points, where its edges are sharp, not from its
+/// pixels. Three quarters of an app's 48 point board of black and white squares, shown at 68 and 52 pixels.
+#[test]
+fn a_drawing_is_scaled_from_its_own_size() {
+    let mut board = Pixmap::new(1024, 1024).unwrap();
+    for (i, c) in (0u32..).zip(board.data_mut().chunks_exact_mut(4)) {
+        let black = (i % 1024 / 256 + i / 1024 / 256).is_multiple_of(2);
+        c.copy_from_slice(if black { &[0, 0, 0, 255] } else { &[255, 255, 255, 255] });
+    }
+    let png = encode_png(&board).unwrap();
+    let noted = crate::png_insert_chunk(png.clone(), b"tEXt", b"Source\0Drawing 48.000x48.000");
+    let row = |png: &[u8], side: f64| {
+        let mut d = Document::new("drawing");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        d.images.insert("board".into(), ImageData::new(Arc::new(png.to_vec()), 1024, 1024));
+        let r = d.create(page, NodeKind::Rectangle, "Board", 0.0, 0.0, side, side).unwrap();
+        d.get_mut(r).unwrap().fills = vec![Paint::image("board", ImageScaleMode::Fill)];
+        let p = crate::render_node(&d, r, 1.0).unwrap();
+        [side as u32 / 4 - 2, side as u32 / 4 - 1, side as u32 / 4, side as u32 / 4 + 1].map(|x| p.pixel(x, 5).unwrap().red())
+    };
+    assert_eq!(row(&noted, 52.0), [0, 0, 255, 255]);
+    let [dark, near, far, light] = row(&noted, 68.0);
+    assert_eq!((dark, light), (0, 255));
+    assert!((12..=18).contains(&near) && far == 255 - near, "{near}, {far}");
+    assert_ne!(row(&png, 52.0), [0, 0, 255, 255]);
+}

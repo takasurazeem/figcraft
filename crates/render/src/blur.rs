@@ -19,12 +19,15 @@ const LEVEL_RATIO: f64 = 1.5;
 
 /// Blur `p` with `b`. `size` is the layer's box (local units, for the progressive line's
 /// unit-box points), `xf` maps local units to `p`'s pixels and `scale` is device pixels per unit.
-/// `system`: blurred as an app that draws with the system's graphics does ([`fx::gaussian`]).
-pub fn apply(p: &mut Pixmap, b: &Blur, size: (f64, f64), xf: Affine, scale: f64, system: bool) {
+/// `system`: blurred as an app that draws with the system's graphics does ([`fx::gaussian`]), and `exact`ly, to the
+/// level ([`crate::system_backdrop::soften_alone`]).
+pub fn apply(p: &mut Pixmap, b: &Blur, size: (f64, f64), xf: Affine, scale: f64, (system, exact): (bool, bool)) {
     let b = b.sanitized();
     let sigma = |r: f64| r / 2.0 * scale;
     if !b.is_progressive() {
-        if system {
+        if exact {
+            crate::system_backdrop::soften_alone(p, sigma(b.radius));
+        } else if system {
             fx::gaussian(p, sigma(b.radius));
         } else {
             fx::blur(p, sigma(b.radius));

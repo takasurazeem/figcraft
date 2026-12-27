@@ -22,6 +22,7 @@
 
 #[cfg_attr(target_arch = "wasm32", path = "audio_web.rs")]
 pub mod audio;
+pub mod drawing;
 pub mod dtcg;
 pub mod fig;
 #[cfg(not(target_arch = "wasm32"))]

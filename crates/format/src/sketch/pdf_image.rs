@@ -65,5 +65,16 @@ fn first_page(bytes: &[u8], scale: Option<f32>) -> Option<Vec<u8>> {
     let picture = image::RgbaImage::from_raw(drawn.width, drawn.height, straight.collect())?;
     let mut png = std::io::Cursor::new(Vec::new());
     picture.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    Some(png.into_inner())
+    Some(noted(png.into_inner(), (w, h)))
+}
+
+/// `png` with the note that it is a picture of a drawing `size` points large, right after its header.
+#[cfg(not(target_arch = "wasm32"))]
+fn noted(png: Vec<u8>, size: (f32, f32)) -> Vec<u8> {
+    const HEADER_END: usize = 8 + 8 + 13 + 4;
+    let (Some(head), Some(rest)) = (png.get(..HEADER_END), png.get(HEADER_END..)) else { return png };
+    let note = [crate::drawing::NOTE, format!("{:.3}x{:.3}", size.0, size.1).as_bytes()].concat();
+    // Its kind isn't counted in a chunk's length.
+    let length = (note.len() as u32 - 4).to_be_bytes();
+    [head, &length, &note, &crc32fast::hash(&note).to_be_bytes(), rest].concat()
 }

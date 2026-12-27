@@ -165,3 +165,40 @@ fn a_wide_shadow_is_as_faint_on_few_pixels() {
     };
     assert_eq!(middle(1), middle(41));
 }
+
+/// A shadow's colour becomes whole levels before it takes its share: to the nearest where it is sharp, cut where it is
+/// blurred, and an inner shadow's comes back from linear light a hair short of some.
+#[test]
+fn a_shadows_colour_is_in_whole_levels() {
+    use crate::fx::{Shade, tints};
+    let level = |grey: f32, alpha: f32, shade| tints([grey, grey, grey, alpha], Some(shade))[255];
+    assert_eq!([Shade::Sharp, Shade::Drop, Shade::Inner].map(|s| level(0.9, 1.0, s)[0]), [230, 229, 229]);
+    assert_eq!([Shade::Sharp, Shade::Drop, Shade::Inner].map(|s| level(0.2, 1.0, s)[0]), [51, 51, 50]);
+    assert_eq!([Shade::Sharp, Shade::Drop, Shade::Inner].map(|s| level(64.0 / 255.0, 1.0, s)[0]), [64; 3]);
+    // Cut once, with its alpha.
+    assert_eq!(level(0.4, 115.0 / 255.0, Shade::Drop), [46, 46, 46, 115]);
+}
+
+/// The system cuts a shadow to where it shows before it colours it: half of half a pixel is a quarter, and has a
+/// quarter of the colour.
+#[test]
+fn a_shadow_is_cut_before_it_is_coloured() {
+    let mut d = Document::new("cut");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 40.0, 40.0).unwrap();
+    d.get_mut(frame).unwrap().fills.clear();
+    let id = d.create(frame, NodeKind::Rectangle, "Box", 10.0, 10.0, 20.0, 20.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::BLACK)];
+    n.fills[0].opacity = 0.3;
+    let grey = Color::new(0.85, 0.85, 0.85, 1.0);
+    let ring = Shadow { color: grey, offset: (0.0, 0.0), radius: 0.0, spread: 0.5, from_outline: true, ..Shadow::default() };
+    n.effects = vec![Effect { kind: EffectKind::DropShadow(ring), visible: true }];
+    let pix = crate::render_node(&d, frame, 1.0).unwrap();
+    // 217 levels at 64/255, not half of the 109 that half a pixel has.
+    let px = pix.pixel(20, 9).unwrap();
+    assert_eq!((px.red(), px.alpha()), (54, 64));
+}

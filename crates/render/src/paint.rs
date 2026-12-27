@@ -60,8 +60,7 @@ pub fn composite(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, b
 /// alphas up too.
 pub(crate) fn composite_on(system: bool, dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: BlendMode) {
     match blend {
-        BlendMode::PlusLighter if system => crate::fx::plus_lighter_adding_alpha(dst, at, src, opacity),
-        BlendMode::PlusDarker if system => crate::fx::plus_darker_adding_alpha(dst, at, src, opacity),
+        BlendMode::PlusDarker if system => crate::levels::plus_darker(dst, at, src, opacity),
         _ if system && crate::levels::onto(dst, at, src, opacity, ts_blend(blend)) => {}
         _ => composite(dst, at, src, opacity, blend),
     }

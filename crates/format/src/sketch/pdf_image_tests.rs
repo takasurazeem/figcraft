@@ -62,6 +62,8 @@ fn a_pdf_picture_shows_its_page() {
     let picture = image::load_from_memory(&data.bytes().unwrap()).unwrap().to_rgba8();
     assert_eq!(picture.get_pixel(256, 256).0, [255, 0, 0, 255]);
     assert_eq!(picture.get_pixel(768, 128).0, [0, 0, 0, 0]);
+    // It says how large the page is.
+    assert_eq!(crate::drawing::size_of(&data.bytes().unwrap()), Some((40.0, 20.0)));
     let [red, green, blue, alpha] = picture.get_pixel(768, 384).0;
     assert!(red <= 1 && green <= 1 && blue >= 254 && alpha.abs_diff(128) <= 1, "{red} {green} {blue} {alpha}");
 }
