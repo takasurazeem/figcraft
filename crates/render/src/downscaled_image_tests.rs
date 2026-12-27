@@ -190,7 +190,7 @@ fn an_image_shown_over_half_its_size_needs_no_room_for_halves() {
     let clip = tiny_skia::Rect::from_xywh(0.0, 0.0, 10.0, 10.0).unwrap();
     let draw = |scale: f32, limit: u64| {
         let m = tiny_skia::Transform::from_scale(scale, scale);
-        crate::layer_budget::within(limit, || crate::resample::system(&img, m, area, clip).is_some())
+        crate::layer_budget::within(limit, || crate::resample::system(&img, m, area, clip, false).is_some())
     };
     // What it draws, and the rows of its first pass.
     let (drawn, held) = draw(0.75, 10 * 40 * 4);
@@ -250,7 +250,7 @@ fn an_image_of_odd_size_is_halved_from_its_own_pixels() {
     let (area, clip) = (tiny_skia::IntRect::from_xywh(0, 0, 4, 4).unwrap(), tiny_skia::Rect::from_xywh(0.0, 0.0, 4.0, 4.0).unwrap());
     let shown = |img: &Pixmap| {
         let k = 4.0 / img.width() as f32;
-        crate::resample::system(img, tiny_skia::Transform::from_scale(k, k), area, clip).unwrap()
+        crate::resample::system(img, tiny_skia::Transform::from_scale(k, k), area, clip, false).unwrap()
     };
     assert_eq!(shown(&side(9)).data(), shown(&side(10)).data());
     let half = |img: &Pixmap| system_export("half", img, ImageScaleMode::Fill, 0.5).pixel(3, 1).unwrap().red();
@@ -266,7 +266,7 @@ fn the_half_of_an_odd_image_counts_whole() {
     let small = tiny_skia::Transform::from_scale(0.4, 0.4);
     // Five by five pixels of it, a pass over at most five rows, and the one drawn.
     for (limit, fits) in [(103, false), (5 * 5 * 4 + 2 * 5 * 4 + 4, true)] {
-        let (drawn, held) = crate::layer_budget::within(limit, || crate::resample::system(&img, small, area, clip).is_some());
+        let (drawn, held) = crate::layer_budget::within(limit, || crate::resample::system(&img, small, area, clip, false).is_some());
         assert_eq!(drawn, fits, "{limit} bytes, {held} held");
     }
 }

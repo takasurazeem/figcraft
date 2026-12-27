@@ -18,6 +18,12 @@ const MAX_WORK: u64 = 60_000_000;
 const MAX_WORK: u64 = 15_000_000;
 /// Deepest layer nesting followed (deeper layers are skipped with a warning).
 const MAX_DEPTH: usize = 200;
+/// Levels of JSON counted in an imported layer: each layer in it takes two, and wrappers (masks, borders,
+/// fades) can go round each.
+pub(crate) const MAX_JSON_DEPTH: usize = 8 * MAX_DEPTH;
+/// How many layers and how much work count for more than any import handles, small enough to add up.
+pub(super) const PAST_LAYERS: usize = 1 << 26;
+pub(super) const PAST_WORK: u64 = 1 << 40;
 /// Largest size and farthest position kept (the REST importer's own bounds).
 const MAX_SIZE: f64 = 1e6;
 const MAX_COORD: f64 = 1e7;
@@ -365,7 +371,11 @@ fn style_radii(l: &Value) -> Option<Value> {
     let radii: Vec<f64> = l.get("style")?.get("corners")?.get("radii")?.as_array()?.iter().filter_map(Value::as_f64).collect();
     let mut l = l.clone();
     for (i, p) in l.get_mut("points")?.as_array_mut()?.iter_mut().enumerate() {
-        p["cornerRadius"] = json!(radii.get(i).or(radii.first())?);
+        let radius = json!(radii.get(i).or(radii.first())?);
+        // What isn't a point stays for the path to skip.
+        if let Some(p) = p.as_object_mut() {
+            p.insert("cornerRadius".into(), radius);
+        }
     }
     Some(l)
 }
@@ -669,10 +679,11 @@ fn afford_copies(cx: &mut Cx, node: &mut JsonMap<String, Value>, own: bool, hold
 }
 
 /// How many layers the REST nodes in `v` hold, theirs too.
-fn layers_in(v: &Value, depth: usize) -> usize {
+pub(super) fn layers_in(v: &Value, depth: usize) -> usize {
     match v {
-        _ if depth > 256 => 0,
-        Value::Array(a) => a.iter().map(|k| layers_in(k, depth + 1)).sum(),
+        // Deeper than that is past any budget.
+        _ if depth > MAX_JSON_DEPTH => PAST_LAYERS,
+        Value::Array(a) => a.iter().fold(0, |n, k| (n + layers_in(k, depth + 1)).min(PAST_LAYERS)),
         Value::Object(m) => 1 + m.get("children").map_or(0, |k| layers_in(k, depth + 1)),
         _ => 0,
     }

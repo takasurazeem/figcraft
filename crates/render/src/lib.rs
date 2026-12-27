@@ -391,8 +391,9 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
 }
 
 /// Render several nodes (in z-order) into an existing pixmap through `view`.
+/// Letters are as designed, as the vectors these pixels go with have them.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
-    nodes_into(doc, ids, view, pix, Live::default(), None, (false, false));
+    nodes_into(doc, ids, view, pix, Live::default(), None, (false, true));
 }
 
 /// [`render_nodes_into`] `live.time` seconds into animated GIFs, with code shaders reading `live`.
@@ -501,7 +502,7 @@ pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let system = doc.system_drawing(id);
     let holder = |n: &figcraft_doc::Node| system && n.id != id && n.kind.is_frame_like() && n.paints_nothing();
     let own = |n: &figcraft_doc::Node, world: Affine| {
-        if holder(n) && !n.clip && n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector {
+        if holder(n) && n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector {
             use figcraft_geom::kurbo::Shape;
             let (mut outline, _) = subtree_outline(doc, n, 0)?;
             outline.apply_affine(world);

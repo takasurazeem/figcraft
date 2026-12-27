@@ -161,7 +161,10 @@ fn text_drawn_for_a_vector_export_has_its_letters_as_designed() {
     let n = d.node(id).unwrap();
     let mut want = Pixmap::new(100, 100).unwrap();
     let (path, rule) = node_outline(&d, n).unwrap();
-    let Some(path) = draw::ts_path(&path) else { return }; // No font.
+    if figcraft_text::db().write().unwrap().default_face().is_none() {
+        return;
+    }
+    let path = draw::ts_path(&path).expect("letters");
     let xf = tiny_skia::Transform::from_translate(20.0, 20.3);
     want.fill_path(&path, &tiny_skia::Paint { anti_alias: true, ..Default::default() }, rule, xf, None);
     let off = |how| {
@@ -189,7 +192,7 @@ fn an_emoji_is_scaled_from_the_picture_its_font_holds() {
     };
     let picture = tiny_skia::PixmapRef::from_bytes(&held.rgba, held.width, held.height).unwrap().to_owned();
     let area = tiny_skia::IntRect::from_xywh(0, 0, 100, 100).unwrap();
-    let want = crate::resample::system(&picture, draw::ts_transform(place), area, area.to_rect()).unwrap();
+    let want = crate::resample::system(&picture, draw::ts_transform(place), area, area.to_rect(), false).unwrap();
     let opts = Options { lod: false, background: Some(Color::TRANSPARENT), ..Options::default() };
     let got = render_view(&d, p, &VIEW, &opts).unwrap();
     assert!(want.pixels().iter().any(|c| c.alpha() == 255));

@@ -238,8 +238,9 @@ fn scaled_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), within: tiny_s
     }
     let takes = |placed| crate::resample::takes(device.pre_concat(placed));
     let (image, transform) = crate::paint::whole_image(img, (w, h), ctx.time, ctx.doc, takes)?;
+    let covers = crate::paint::covers_box(img, f64::from(image.width()), f64::from(image.height()), w, h);
     on_device_pixels(within, xf, limit, p.opacity.clamp(0.0, 1.0), |device, area, clip| {
-        crate::resample::system(&image, device.pre_concat(transform), area, clip)
+        crate::resample::system(&image, device.pre_concat(transform), area, clip, covers)
     })
 }
 
@@ -252,7 +253,7 @@ fn shaded_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), within: tiny_s
     }
     let size = (crate::paint::paint_side(w), crate::paint::paint_side(h));
     let b = within.transform(ts_transform(xf))?;
-    let corner = (b.left().floor() as i32, b.top().floor() as i32);
+    let corner = (snap_px(b.left().into()).floor() as i32, snap_px(b.top().into()).floor() as i32);
     on_device_pixels(within, xf, limit, 1.0, |_, area, _| {
         // The system starts the pattern where it starts to draw: past the export's edge there is nothing.
         let corner = if ctx.whole { (area.x(), area.y()) } else { corner };
@@ -280,7 +281,7 @@ fn system_tile(ctx: &Ctx, img: &ImagePaint, device: Transform, opacity: f32) -> 
     let pixmap = if (tw as u32, th as u32) == (image.width(), image.height()) {
         image
     } else {
-        std::sync::Arc::new(crate::resample::system(&image, onto, area, area.to_rect())?)
+        std::sync::Arc::new(crate::resample::system(&image, onto, area, area.to_rect(), false)?)
     };
     Some(Prepared::Pattern {
         pixmap,
@@ -1070,7 +1071,8 @@ fn shadows_hidden(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
     (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle))
         && n.corners.style.is_round()
         && n.fills.iter().any(|f| f.visible)
-        && clip_covers(n, xf, size, false)
+        // A pixel more all round: a corner filled as straight pieces lies less than that inside its arc.
+        && clip_covers(n, Affine::translate((1.0, 1.0)) * xf, (size.0 + 2, size.1 + 2), false)
 }
 
 /// The outlines the drop shadows of `n` are cast from in a render at `scale` (`lod`: one that draws
@@ -1407,6 +1409,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             ctx.lay(pix, (lx, ly), g, op, BlendMode::Normal);
         }
     }
+    // Its share of the budget is free again for what the content draws.
+    drop(kept);
     if back_first {
         layer_effects(ctx, &mut layer, n, id, lxf);
     } else if casts {
@@ -1557,17 +1561,25 @@ fn draw_inner_shadows(
     uncut: bool,
 ) {
     let cast = if uncut { shadow::inner_shadow_uncut } else { shadow::inner_shadow };
-    for e in n.effects.iter().filter(|e| e.visible) {
-        if let EffectKind::InnerShadow(s) = &e.kind
-            && let Some(inner) = shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, ctx.system_drawing, s))
-        {
-            if uncut {
-                ctx.composite(p, at, &inner, 1.0, s.blend);
-            } else {
-                ctx.lay(p, at, &inner, 1.0, s.blend);
-            }
+    let shadows = n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::InnerShadow(s) = &e.kind { Some(s) } else { None });
+    let shadows = shadows.filter_map(|s| Some((shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, ctx.system_drawing, s))?, s.blend)));
+    let mut draw = |sh: &Pixmap, blend: BlendMode| {
+        if uncut {
+            ctx.composite(p, at, sh, 1.0, blend);
+        } else {
+            ctx.lay(p, at, sh, 1.0, blend);
         }
+    };
+    // On a glass with light, the system draws them by themselves first: their blend modes reach only each
+    // other.
+    if n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::Glass(g) if g.pull && g.light_intensity > 0.0))
+        && let Some(_held) = crate::layer_budget::Held::take(size.0, size.1, 1)
+        && let Some(mut own) = Pixmap::new(size.0, size.1)
+    {
+        shadows.for_each(|(sh, blend)| ctx.composite(&mut own, (0, 0), &sh, 1.0, blend));
+        return draw(&own, BlendMode::Normal);
     }
+    shadows.for_each(|(sh, blend)| draw(&sh, blend));
 }
 
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as
@@ -2511,7 +2523,7 @@ fn blit_held(pix: &mut Pixmap, bitmap: &figcraft_text::ColorBitmap, place: Affin
             return None;
         }
         let area = tiny_skia::IntRect::from_ltrb(r.x0.floor() as i32, r.y0.floor() as i32, r.x1.ceil() as i32, r.y1.ceil() as i32)?;
-        let out = crate::resample::system(&image, ts_transform(place), area, area.to_rect())?;
+        let out = crate::resample::system(&image, ts_transform(place), area, area.to_rect(), false)?;
         Some((area, out))
     };
     match shown() {

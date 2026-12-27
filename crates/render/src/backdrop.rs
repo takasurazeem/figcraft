@@ -360,6 +360,9 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
         keep_inside(&mut back, Rect::new((k.x0 - ox) * s, (k.y0 - oy) * s, (k.x1 - ox) * s, (k.y1 - oy) * s));
     }
     let xf = view.transform() * doc.world_transform(id);
+    // What isn't kept is cleared: the blur goes on from the edge of what is.
+    let kept = keep.map(|k| view.transform().transform_rect_bbox(k));
+    let seen = |r: Rect| kept.map(|k| r.intersect(k)).filter(|r| r.width() > 0.0 && r.height() > 0.0).unwrap_or(r);
     effects(
         n,
         EffectFrame {
@@ -370,7 +373,7 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
             xf,
             scale: view.scale,
             uncut: false,
-            seen: doc.system_drawing(id).then(|| seen(&shape, xf)),
+            seen: doc.system_drawing(id).then(|| seen(self::seen(&shape, xf))),
         },
     )
 }
@@ -403,7 +406,7 @@ pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: 
     // The layer's top-left pixel is `pad` pixels into what lies beneath.
     let at = i32::try_from(pad).ok()?;
     let under = Under::new(&back, (at, at), None);
-    crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(&under), (in_mask, false));
+    crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(&under), (in_mask, true));
     Some(pix)
 }
 

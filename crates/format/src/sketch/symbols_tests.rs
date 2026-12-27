@@ -804,3 +804,19 @@ fn image_overrides_on_an_instance_are_its_masters() {
     assert_ne!(image(own), image(plain));
     assert_eq!(image(inside(&doc, outer, "Inner")), image(own));
 }
+
+/// Layers nested as deep as the import takes them are all counted against its budgets.
+#[test]
+fn deep_layers_are_all_counted() {
+    let mut deep = json!({"type": "RECTANGLE"});
+    for _ in 0..299 {
+        deep = json!({"type": "FRAME", "children": [deep]});
+    }
+    assert_eq!(super::tree::layers_in(&deep, 0), 300);
+    assert!(super::symbols::weight(&deep, 0) > 600);
+    // Deeper than any import nests them, they are past any budget.
+    for _ in 0..600 {
+        deep = json!({"type": "FRAME", "children": [deep]});
+    }
+    assert!(super::tree::layers_in(&deep, 0) >= super::tree::PAST_LAYERS && super::symbols::weight(&deep, 0) >= super::tree::PAST_WORK);
+}
