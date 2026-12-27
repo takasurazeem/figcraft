@@ -37,6 +37,9 @@ pub(crate) struct Surface<'a> {
     /// Cut each inner shadow by the outline on its own, over what the outline left of the fills, as
     /// the system's graphics do: along the edge their alphas add up.
     pub apart: bool,
+    /// The fills and the inner shadows are finished by themselves before they are laid down: the shadows blend with the fills
+    /// alone.
+    pub own: bool,
     /// Draws the fills and what lies under them as without contents, where each of them meets the edge on its own.
     pub each: Option<&'a dyn Fn(&mut Pixmap)>,
     /// Draws the contents for the pixels along the edge, where some of them add up no further than white or black.
@@ -91,9 +94,19 @@ impl Surface<'_> {
         let inner = self.inner.filter(|_| self.apart);
         if inner.is_none() && self.each.is_none() {
             return through(pix, &cover, (x, y), xf, |below, drawn, everywhere, at| {
-                paint(drawn, everywhere, at);
-                if let Some(f) = self.inner {
-                    f(drawn, (-x, -y), true);
+                let alone = self.own.then(|| Pixmap::new(drawn.width(), drawn.height())).flatten();
+                if let (Some(mut own), Some(f)) = (alone, self.inner) {
+                    fills(&mut own, everywhere, at);
+                    f(&mut own, (-x, -y), true);
+                    if let Some((b, _)) = self.back {
+                        drawn.draw_pixmap(-x, -y, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                    }
+                    drawn.draw_pixmap(0, 0, own.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                } else {
+                    paint(drawn, everywhere, at);
+                    if let Some(f) = self.inner {
+                        f(drawn, (-x, -y), true);
+                    }
                 }
                 if let Some(f) = self.contents {
                     f(drawn, at, below, (x, y), &clip());

@@ -1363,19 +1363,25 @@ fn draw_apart(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     true
 }
 
-/// Draw `n` where it is a frame that clips and paints something of its own, a fill, a border or an inner shadow, with layers in it
-/// or inner shadows that blend: the system's graphics finish it before they lay it down, so those blend with what is in the
-/// frame only. Not where
-/// one of its own fills blends, exported or not. False, with nothing drawn, for any other.
+/// Whether a fill of `n` blends by a mode of its own, exported or not.
+fn has_blended_fill(n: &Node) -> bool {
+    let shown = |f: &Paint| f.visible && (f.opacity > 0.0 || !f.show_in_export);
+    n.fills.iter().any(|f| shown(f) && !matches!(f.blend, BlendMode::Normal | BlendMode::PassThrough))
+}
+
+/// Draw `n` where it is a frame that clips and paints something of its own, a fill, a border, an inner shadow or a blur, with
+/// layers in it or inner shadows that blend: the system's graphics finish it before they lay it down, so those blend with
+/// what is in the frame only. Not where one of its own fills blends, exported or not. False, with nothing drawn, for any
+/// other.
 #[inline(never)]
 fn draw_closed(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) -> bool {
     let shown = || n.fills.iter().filter(|f| f.visible && f.opacity > 0.0);
     let insides =
         || n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::InnerShadow(s) = &e.kind { Some(s.blend) } else { None });
     let blends = |b: BlendMode| !matches!(b, BlendMode::Normal | BlendMode::PassThrough);
-    let paints = || shown().next().is_some() || n.has_visible_stroke() || insides().next().is_some();
+    let paints = || shown().next().is_some() || n.has_visible_stroke() || insides().next().is_some() || backdrop::has_effects(n);
     if !(ctx.system_edges && n.visible && n.clip && n.kind.is_frame_like() && n.blend == BlendMode::PassThrough)
-        || n.fills.iter().any(|f| f.visible && (f.opacity > 0.0 || !f.show_in_export) && blends(f.blend))
+        || has_blended_fill(n)
         || !paints()
         || !(insides().any(blends) || n.children.iter().filter_map(|c| ctx.doc.node(*c)).any(|c| c.visible && blends_below(ctx.doc, c)))
     {
@@ -1605,7 +1611,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     }
     let mut unshadowed = if casts && ctx.system_drawing { read_backdrop(pix, back_cover.is_some() || (back_first && swaps)) } else { None };
     if back_first && let Some(b) = unshadowed.take() {
-        let own = back_shape.as_ref().map(|shape| backdrop::own_box(n, shape, lxf));
+        let own = back_shape.as_ref().map(|shape| backdrop::picture_box(n, shape, lxf, ctx.scale));
         match back_shape.as_ref().filter(|_| swaps) {
             Some(shape) => {
                 ctx.step(pix, |pix| backdrop::put_through(pix, (lx, ly), &b, (shape, lxf), op, own.filter(|_| backdrop::is_apart(ctx.under))))
@@ -1841,7 +1847,7 @@ fn put_together_apart(
     if let Some(shape) = shape {
         behind = cut_by(behind, cover);
         let row = behind.width() as usize;
-        backdrop::soften_start(behind.data_mut(), (row, 4), backdrop::own_box(n, shape, lxf));
+        backdrop::soften_start(behind.data_mut(), (row, 4), backdrop::picture_box(n, shape, lxf, ctx.scale));
     }
     (plain, Some(behind))
 }
@@ -2095,11 +2101,15 @@ fn backdrop_layer(
     lxf: Affine,
     uncut: bool,
 ) -> Option<Pixmap> {
-    // In a group with a blend mode of its own, nothing of it shows round an opaque fill over it, not even along the edge.
-    // (Round a text's letters it does.)
+    // Under an opaque fill the system leaves a blur out: nothing of it shows, not even along the edge. (Round a text's letters
+    // it does.)
     let covered =
         || n.fills.iter().any(|f| f.visible && matches!(f.blend, BlendMode::Normal | BlendMode::PassThrough) && shadow::fills_opaque(ctx.doc, n, f));
-    if ctx.system_edges && !matches!(n.kind, NodeKind::Text(_)) && covered() && backdrop::blended_group(ctx.doc, n).is_some() {
+    if ctx.system_edges
+        && !matches!(n.kind, NodeKind::Text(_))
+        && covered()
+        && !n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::Glass(_)))
+    {
         return None;
     }
     let ((lx, ly), (lw, lh)) = (at, size);
@@ -2720,11 +2730,6 @@ fn sees_backdrop(doc: &Document, n: &Node) -> bool {
     doc.subtree(n.id).iter().skip(1).any(|c| doc.node(*c).is_some_and(backdrop::has_effects))
 }
 
-/// Whether several fills of `n` show, one over the other.
-fn shows_several(n: &Node) -> bool {
-    n.fills.iter().filter(|f| f.visible && f.opacity > 0.0).count() > 1
-}
-
 /// The paints from the last one that hides those under it: the system draws a text's letters in no others, so
 /// their edges aren't covered twice.
 fn from_opaque(paints: &[Paint]) -> &[Paint] {
@@ -2977,6 +2982,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 by_layer: adding.then_some(&by_layer),
                 contents: (with_contents || border == Some(Border::Together)).then_some(&contents),
                 apart: each,
+                own: ctx.system_edges && n.kind.is_frame_like() && is_one_surface(n) && !has_blended_fill(n),
                 each: (with_contents && !together).then_some(&fills_alone),
                 ..surface
             };
@@ -2990,7 +2996,9 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let from_pixels = surface.inner.is_some() && shadow::inner_from_pixels(doc, n);
             // With what the frame clips the fills are one surface still.
             let apart = each && surface.contents.is_none() && surface.back.is_none();
-            let cut = (surface.shares_edge() || ctx.system_drawing && shows_several(n))
+            // The system's graphics cut a frame's stacked fills together as well, a shape's one by one.
+            let stacked = || n.fills.iter().filter(|f| f.visible && f.opacity > 0.0).count() > 1;
+            let cut = (surface.shares_edge() || ctx.system_drawing && n.kind.is_frame_like() && stacked())
                 && !apart
                 && !splatted
                 && closed

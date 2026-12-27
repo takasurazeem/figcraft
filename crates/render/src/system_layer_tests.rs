@@ -278,3 +278,73 @@ fn glass_at_a_clip_on_whole_pixels_sees_past_it() {
         assert_eq!((px.red(), px.alpha()), (102, 255), "row {y}");
     }
 }
+
+/// A frame's inner shadows blend with its own fill alone where none of its fills blends, whether it clips or not.
+#[test]
+fn inner_shadows_blend_with_the_frames_own_fill_only() {
+    let shown = |blends: bool| {
+        let (mut d, page) = page();
+        shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 });
+        let id = d.create(page, NodeKind::Frame, "Frame", 10.0, 10.0, 40.0, 40.0).unwrap();
+        let light = Shadow {
+            color: Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 },
+            offset: (0.0, 6.0),
+            radius: 0.0,
+            blend: figcraft_color::BlendMode::PlusLighter,
+            ..Shadow::default()
+        };
+        let n = d.get_mut(id).unwrap();
+        n.clip = false;
+        n.fills = vec![Paint { opacity: 0.5, ..Paint::solid(Color::WHITE) }];
+        if blends {
+            n.fills[0].blend = figcraft_color::BlendMode::Screen;
+        }
+        n.effects = vec![Effect { kind: EffectKind::InnerShadow(light), visible: true }];
+        // With a layer in it that reaches the page.
+        let id = shape(&mut d, id, NodeKind::Rectangle, [5.0, 25.0, 10.0, 10.0], Color::BLACK);
+        d.get_mut(id).unwrap().blend = figcraft_color::BlendMode::PlusLighter;
+        crate::render_node(&d, page, 1.0).unwrap().pixel(30, 13).unwrap().red()
+    };
+    // A half of white and the light, whatever the page is; over a fill that blends, the page as well.
+    assert!(shown(false).abs_diff(179) <= 1, "{}", shown(false));
+    assert!(shown(true).abs_diff(204) <= 1, "{}", shown(true));
+}
+
+/// Two fills of a shape meet its edge one by one: half a pixel of each covers three quarters of it.
+#[test]
+fn stacked_fills_are_cut_one_by_one() {
+    let (mut d, page) = page();
+    let id = shape(&mut d, page, NodeKind::Rectangle, [10.5, 10.0, 40.0, 40.0], Color::BLACK);
+    let n = d.get_mut(id).unwrap();
+    n.fills.push(Paint::solid(Color::BLACK));
+    n.fills[1].opacity = 0.996;
+    let alpha = drawn(&d, page).pixel(10, 30).unwrap().alpha();
+    assert!(alpha.abs_diff(191) <= 1, "{alpha}");
+}
+
+/// Under an opaque fill a blur is left out: it doesn't show along the edge either.
+#[test]
+fn a_blur_under_an_opaque_fill_is_left_out() {
+    let shown = |blurs: bool| {
+        let (mut d, page) = page();
+        shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], Color::WHITE);
+        shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 12.0, 60.0], Color::BLACK);
+        let id = shape(&mut d, page, oval(), [10.5, 10.0, 40.0, 40.0], Color { r: 0.6, g: 0.6, b: 0.6, a: 1.0 });
+        if blurs {
+            d.get_mut(id).unwrap().effects = vec![Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(12.0)), visible: true }];
+        }
+        drawn(&d, page)
+    };
+    assert!(shown(true).data() == shown(false).data());
+}
+
+/// A layer that fades by a half of a level more than a whole one fades by the next: 0.7 is 179 of 255.
+#[test]
+fn a_half_level_rounds_up() {
+    let (mut d, page) = page();
+    let id = shape(&mut d, page, NodeKind::Rectangle, [10.0, 10.0, 30.0, 30.0], Color::BLACK);
+    let n = d.get_mut(id).unwrap();
+    n.fills.push(Paint::solid(Color::BLACK));
+    n.opacity = 0.7;
+    assert_eq!(drawn(&d, page).pixel(25, 25).unwrap().alpha(), 179);
+}

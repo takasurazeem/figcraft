@@ -158,7 +158,9 @@ fn paint(cx: &mut Cx, f: &Value, w: f64, h: f64) -> Option<Value> {
         p["boundVariables"] = var;
     }
     if let Some(ctx) = f.get("contextSettings") {
-        if let Some(o) = num(ctx, "opacity") {
+        // (A plain colour's own opacity counts only where it is none: Sketch draws it as strong as the colour is.)
+        let plain = f.get("fillType").and_then(Value::as_i64).unwrap_or(0) == 0;
+        if let Some(o) = num(ctx, "opacity").filter(|o| !plain || *o <= 0.0) {
             p["opacity"] = json!(o.clamp(0.0, 1.0));
         }
         if let Some(b) = ctx.get("blendMode").and_then(Value::as_i64).and_then(blend) {

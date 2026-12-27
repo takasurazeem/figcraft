@@ -28,8 +28,7 @@ fn r(name: &str) -> Value {
 fn solid_and_disabled_fills() {
     let mut second = solid_fill(0.0, 0.0, 1.0, 1.0);
     second["isEnabled"] = json!(false);
-    let mut half = solid_fill(1.0, 0.0, 0.0, 1.0);
-    half["contextSettings"]["opacity"] = json!(0.5);
+    let half = solid_fill(1.0, 0.0, 0.0, 0.5);
     let (doc, _) = open(vec![styled(r("Two"), "fills", json!([half, second]))]);
     let fills = &node(&doc, "Two").fills;
     assert_eq!(fills.len(), 2);
@@ -760,4 +759,31 @@ fn a_shadow_blurs_by_a_hundred_at_most() {
     let (doc, _) = open(vec![styled(r("Wide"), "shadows", shadow(146.0)), styled(r("Under"), "shadows", shadow(90.0))]);
     let blur = |name: &str| node(&doc, name).effects.iter().find_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s.radius) } else { None });
     assert_eq!((blur("Wide"), blur("Under")), (Some(100.0), Some(90.0)));
+}
+
+/// Sketch draws a plain colour as strong as the colour is: the opacity its fill has beside that doesn't count, but for none
+/// at all. A gradient's does.
+#[test]
+fn a_plain_fills_own_opacity_does_not_count() {
+    let faded = |mut fill: Value, by: f64| {
+        fill["contextSettings"]["opacity"] = json!(by);
+        json!([fill])
+    };
+    let mut gradient = solid_fill(0.0, 0.0, 0.0, 1.0);
+    gradient["fillType"] = json!(1);
+    gradient["gradient"] = json!({"_class": "gradient", "gradientType": 0, "from": "{0.5, 0}", "to": "{0.5, 1}", "stops": [
+        {"_class": "gradientStop", "position": 0, "color": color(0.0, 0.0, 0.0, 1.0)},
+        {"_class": "gradientStop", "position": 1, "color": color(1.0, 1.0, 1.0, 1.0)},
+    ]});
+    let (doc, _) = open(vec![
+        styled(r("Weak"), "fills", faded(solid_fill(1.0, 0.0, 0.0, 0.6), 0.25)),
+        styled(r("None"), "fills", faded(solid_fill(1.0, 0.0, 0.0, 0.6), 0.0)),
+        styled(r("Gradient"), "fills", faded(gradient, 0.25)),
+    ]);
+    let shows = |name: &str| {
+        let p = &node(&doc, name).fills[0];
+        let own = if let PaintKind::Solid { color } = &p.kind { color.a } else { 1.0 };
+        (own * p.opacity * 100.0).round()
+    };
+    assert_eq!(["Weak", "None", "Gradient"].map(shows), [60.0, 0.0, 25.0]);
 }

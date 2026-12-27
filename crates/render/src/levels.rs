@@ -159,7 +159,7 @@ pub(crate) fn plus_darker(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacit
 /// Puts what `blend` makes of each pixel of `dst` and that of `src` over it, taken at `opacity`, in its place.
 fn each(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: impl Fn([u8; 4], [u8; 4]) -> [u8; 4]) {
     // A whole level too.
-    let opacity = if opacity.is_finite() { (f64::from(opacity.clamp(0.0, 1.0)) * 255.0 + 0.5) as u32 } else { 0 };
+    let opacity = if opacity.is_finite() { (f64::from(opacity.clamp(0.0, 1.0)) * 255.0 + 0.5 + 1e-4) as u32 } else { 0 };
     crate::fx::overlap_rows(dst, at, src, |to, from, _, _| {
         for (d, s) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
             if s[3] == 0 {

@@ -107,17 +107,6 @@ fn copy_rect(pix: &Pixmap, x: i32, y: i32, w: u32, h: u32) -> Option<Pixmap> {
     Some(part)
 }
 
-fn blends(b: figcraft_color::BlendMode) -> bool {
-    use figcraft_color::BlendMode;
-    !matches!(b, BlendMode::Normal | BlendMode::PassThrough)
-}
-
-/// The nearest group or frame round `n` with a blend mode of its own.
-pub(crate) fn blended_group<'a>(doc: &'a Document, n: &Node) -> Option<&'a Node> {
-    let up = |i: Option<NodeId>| i.and_then(|i| doc.node(i));
-    std::iter::successors(up(n.parent), |g| up(g.parent)).take(crate::MAX_EXPORT_DEPTH).find(|g| blends(g.blend))
-}
-
 /// `part`, the pixels at `(x, y)` of a surface of `size`, composited onto the surfaces `under` it.
 fn onto(mut part: Pixmap, under: Option<&Under>, (x, y): (i32, i32), size: (u32, u32)) -> Option<Pixmap> {
     let Some(u) = under else { return Some(part) };
@@ -253,14 +242,13 @@ pub fn is_apart(under: Option<&Under>) -> bool {
     std::iter::successors(under, |u| u.below).any(|u| !u.replaces)
 }
 
-/// Takes from the first and the last columns and rows of `cover` (`stride` numbers to a pixel) under a layer whose box is `b`
-/// there their share of a pixel once more: the system's picture of a blurred backdrop starts between two pixels, as
+/// Takes from the first and the last columns and rows of `cover` (`stride` numbers to a pixel) under the picture
+/// `b` ([`picture_box`]) their share of a pixel once more: the system's picture of a blurred backdrop starts between two pixels, as
 /// the shape does, and is a whole number of them wide and high. That shows where the picture lies on nothing.
 pub fn soften_start(cover: &mut [u8], (width, stride): (usize, usize), b: Rect) {
     // How much of pixel `i` of a line the picture of what lies from `from` to `to` covers.
     let part = |i: usize, from: f64, to: f64| {
-        let end = from + (to - from - 1e-3).ceil();
-        let part = (end.min(i as f64 + 1.0) - from.max(i as f64)).clamp(0.0, 1.0);
+        let part = (to.min(i as f64 + 1.0) - from.max(i as f64)).clamp(0.0, 1.0);
         if part < 1e-3 || part > 1.0 - 1e-3 { 1.0 } else { part }
     };
     for (i, row) in cover.chunks_exact_mut(width * stride).enumerate() {
@@ -275,7 +263,7 @@ pub fn soften_start(cover: &mut [u8], (width, stride): (usize, usize), b: Rect) 
 }
 
 /// Put the blurred `back` in the place of the pixels of `dst` at `at`, `opacity` of it, through the
-/// layer's `shape` (`xf`: local → the pixels of `back`); `apart`, the layer's box where `dst` is a layer of its own ([`is_apart`]).
+/// layer's `shape` (`xf`: local → the pixels of `back`); `apart`, its [`picture_box`] where `dst` is a layer of its own ([`is_apart`]).
 pub fn put_through(dst: &mut Pixmap, at: (i32, i32), back: &Pixmap, (shape, xf): (&Outline, Affine), opacity: f32, apart: Option<Rect>) {
     // With nothing to blur, what is there stays.
     if back.data().iter().all(|v| *v == 0) {
@@ -298,7 +286,16 @@ pub fn own_box(n: &Node, shape: &Outline, xf: Affine) -> Rect {
     figcraft_geom::transform_rect_bbox(xf, own)
 }
 
-/// Where that starts.
+/// Where the picture of what is blurred behind `n` lies there: it starts with that box, and is a whole number of the pixels
+/// it is made of wide and high, which are larger for a wide blur ([`blurs_smaller`]).
+pub fn picture_box(n: &Node, shape: &Outline, xf: Affine, scale: f64) -> Rect {
+    let own = own_box(n, shape, xf);
+    let by = f64::from(blurs_smaller(n, scale).unwrap_or(1));
+    let whole = |v: f64| ((v - 1e-3) / by).ceil() * by;
+    Rect::new(own.x0, own.y0, own.x0 + whole(own.width()), own.y0 + whole(own.height()))
+}
+
+/// Where that box starts.
 pub fn place(n: &Node, shape: &Outline, xf: Affine) -> figcraft_geom::Point {
     let at = own_box(n, shape, xf).origin();
     if at.is_finite() { at } else { figcraft_geom::Point::ORIGIN }
