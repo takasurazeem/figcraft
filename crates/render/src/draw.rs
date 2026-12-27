@@ -1423,7 +1423,7 @@ fn draw_stepped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth:
 }
 
 /// [`draw_node`] for a node already looked up.
-fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) {
+pub(crate) fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) {
     let toned = toned(ctx, n);
     let n = toned.as_deref().unwrap_or(n);
     // Its drop shadows as drawn: an unclipped frame's without their spread.

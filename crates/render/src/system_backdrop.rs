@@ -177,6 +177,13 @@ pub(crate) fn beneath(ctx: &Ctx, id: NodeId, room: Room, by: u8) -> Option<Small
     let bounds = crate::draw::Bounds::default();
     let half = Ctx { scale: view.scale, under: None, cut: None, fade: None, until: Some(&until), bounds: &bounds, ..*ctx };
     crate::draw::at_layer_depth(0, || {
+        // In a group with a blend mode of its own, that is all there is.
+        if let Some(group) = ctx.doc.node(id).and_then(|n| crate::backdrop::blended_group(ctx.doc, n)) {
+            let mut alone = Box::new(group.clone());
+            (alone.blend, alone.opacity) = (figcraft_color::BlendMode::Normal, 1.0);
+            crate::draw::draw_layer(&half.on_page_of(id), &mut pix, &alone, view.transform() * crate::parent_transform(ctx.doc, group.id), 0);
+            return;
+        }
         for root in export.ids {
             crate::draw::draw_node(&half.on_page_of(*root), &mut pix, *root, view.transform() * crate::parent_transform(ctx.doc, *root), 0);
         }

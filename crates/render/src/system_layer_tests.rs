@@ -111,3 +111,30 @@ fn a_shadow_crosses_an_edge_in_whole_levels() {
     let across: Vec<u8> = (26..36).map(|x| p.pixel(x, 30).unwrap().alpha()).collect();
     assert_eq!(across, [255, 253, 236, 175, 80, 19, 2, 0, 0, 0]);
 }
+
+/// What is blurred behind a layer in a group with a blend mode of its own is only what the group holds: at the edge of a
+/// covered blur nothing of the page is added to the page.
+#[test]
+fn a_blur_in_a_blended_group_does_not_see_the_page() {
+    let shown = |radius: f64, below: bool| {
+        let (mut d, page) = page();
+        let blue = Color { r: 0.1, g: 0.1, b: 0.5, a: 1.0 };
+        shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], blue);
+        let group = d.create(page, NodeKind::Group, "Group", 0.0, 0.0, 60.0, 60.0).unwrap();
+        d.get_mut(group).unwrap().blend = figcraft_color::BlendMode::PlusLighter;
+        if below {
+            shape(&mut d, group, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], blue);
+        }
+        let id = d.create(group, NodeKind::Rectangle, "Blur", 10.0, 10.0, 40.0, 40.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        n.fills.clear();
+        n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(radius)), visible: true }];
+        let px = crate::render_node(&d, page, 1.0).unwrap().pixel(30, 30).unwrap();
+        (px.red(), px.blue())
+    };
+    // At full size and at half.
+    for radius in [8.0, 24.0] {
+        assert_eq!(shown(radius, false), (26, 128), "{radius}");
+        assert!(shown(radius, true).1 > 250, "{radius}: what the group holds is seen");
+    }
+}

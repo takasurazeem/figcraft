@@ -107,7 +107,20 @@ fn copy_rect(pix: &Pixmap, x: i32, y: i32, w: u32, h: u32) -> Option<Pixmap> {
     Some(part)
 }
 
-/// `part`, the pixels at `(x, y)` of a surface, composited onto the surfaces `under` it.
+fn blends(b: figcraft_color::BlendMode) -> bool {
+    use figcraft_color::BlendMode;
+    !matches!(b, BlendMode::Normal | BlendMode::PassThrough)
+}
+
+/// The nearest group or frame round `n` with a blend mode of its own: on a page the system draws, what is blurred behind a
+/// layer in it is only what the group holds.
+pub(crate) fn blended_group<'a>(doc: &'a Document, n: &Node) -> Option<&'a Node> {
+    let up = |i: Option<NodeId>| i.and_then(|i| doc.node(i));
+    std::iter::successors(up(n.parent), |g| up(g.parent)).take(crate::MAX_EXPORT_DEPTH).find(|g| blends(g.blend))
+}
+
+/// `part`, the pixels at `(x, y)` of a surface, composited onto the surfaces `under` it, as far as they are seen from it:
+/// on a page the system draws, not past one that goes on in a blend mode of its own.
 fn onto(mut part: Pixmap, under: Option<&Under>, x: i32, y: i32) -> Option<Pixmap> {
     let Some(u) = under else { return Some(part) };
     let (w, h) = (part.width(), part.height());
@@ -117,6 +130,9 @@ fn onto(mut part: Pixmap, under: Option<&Under>, x: i32, y: i32) -> Option<Pixma
         let mut merged = copy_rect(u.pix, ux, uy, w, h)?;
         replace(&mut merged, (0, 0), &part, u.clip.map(|m| (m, (x, y))));
         return onto(merged, u.below, ux, uy);
+    }
+    if u.system_drawing && blends(u.blend) {
+        return Some(part);
     }
     let mut out = backdrop(u.pix, u.below, ux, uy, w, h)?;
     if let Some(m) = u.clip {
