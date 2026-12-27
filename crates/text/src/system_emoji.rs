@@ -26,7 +26,8 @@ impl Glyph {
         let held = self.face.color_strike(self.gid, px - HAIR)?;
         let s = px / held.em;
         let at = xf * Point::new(self.x, self.y);
-        let at = (at.x + held.left * s, at.y + held.top * s);
+        // Its top is on a whole pixel, wherever its size leaves it.
+        let at = (at.x + held.left * s, (at.y + held.top * s).round());
         (at.0.is_finite() && at.1.is_finite()).then(|| (held, Affine::translate(at) * Affine::scale(s)))
     }
 }

@@ -60,7 +60,7 @@ pub(crate) fn apply(l: &Value, node: &mut JsonMap<String, Value>) {
     node.insert("strokesIncludedInLayout".into(), json!(g.get("bordersAffectLayout").and_then(Value::as_bool) == Some(true)));
     // The stack's own sizing: fit hugs its content.
     let (main, cross) = if row { ("horizontalSizing", "verticalSizing") } else { ("verticalSizing", "horizontalSizing") };
-    let mode = |k: &str| if l.get(k).and_then(Value::as_i64) == Some(1) { "AUTO" } else { "FIXED" };
+    let mode = |k: &str| if fits(l, k) { "AUTO" } else { "FIXED" };
     node.insert("primaryAxisSizingMode".into(), json!(mode(main)));
     node.insert("counterAxisSizingMode".into(), json!(mode(cross)));
     // Items: flow order, sizing, absolute ones.
@@ -105,6 +105,19 @@ fn holds_across(l: &Value, row: bool) -> Option<&Value> {
     (widest.1 && (across(l)? - pad - widest.0).abs() < 0.01).then_some(widest.2)
 }
 
+/// Whether the size `key` of `l` fits what it holds. A stack with nothing to fit keeps its size, where an auto layout would
+/// shrink to its padding; so does one along which an item fills it, which then has what the others leave.
+fn fits(l: &Value, key: &str) -> bool {
+    let sizing = |l: &Value| l.get(key).and_then(Value::as_i64);
+    let along = |l: &Value| {
+        let row = l.get("groupLayout").and_then(|g| g.get("flexDirection")).and_then(Value::as_i64).unwrap_or(0) == 0;
+        row == (key == "horizontalSizing")
+    };
+    let mut items = super::tree::layers(l).iter().filter(|i| !ignores_layout(i)).peekable();
+    let keeps = is_stack(l) && (items.peek().is_none() || along(l) && items.any(|i| !hidden(i) && sizing(i) == Some(2)));
+    sizing(l) == Some(1) && !keeps
+}
+
 fn hidden(src: &Value) -> bool {
     src.get("isVisible").and_then(Value::as_bool) == Some(false)
 }
@@ -132,7 +145,7 @@ fn item(src: &Value, m: &mut JsonMap<String, Value>, row: bool, stretch: bool, h
         m.insert("opacity".into(), json!(0.0));
     }
     let sizing = |k: &str| match src.get(k).and_then(Value::as_i64) {
-        Some(1) => "HUG",
+        Some(1) if fits(src, k) => "HUG",
         Some(2) => "FILL",
         _ => "FIXED",
     };

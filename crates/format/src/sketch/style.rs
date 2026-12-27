@@ -40,6 +40,11 @@ pub(crate) fn apply(cx: &mut Cx, style: &Value, w: f64, h: f64, node: &mut JsonM
             node.insert("blendMode".into(), json!(b));
         }
     }
+    // A layer that fades is a group of its own: nothing in it blends with what lies under it.
+    let fades = node.get("opacity").and_then(Value::as_f64).is_some_and(|o| o < 1.0);
+    if fades && node.get("blendMode").and_then(Value::as_str).is_none_or(|b| b == "PASS_THROUGH") {
+        node.insert("blendMode".into(), json!("NORMAL"));
+    }
 }
 
 /// A style's fills as REST paints.

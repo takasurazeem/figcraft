@@ -370,10 +370,11 @@ fn normal(x: f64) -> f64 {
     if x < 0.0 { above } else { 1.0 - above }
 }
 
-/// Clear the pixels of `p` whose middles are outside `area`.
+/// Clear the pixels of `p` whose middles don't lie within `area`: one on its very edge doesn't.
 pub(crate) fn keep_within(p: &mut Pixmap, area: figcraft_geom::Rect) {
+    const HAIR: f64 = 1e-6;
     let w = p.width() as usize;
-    let inside = |at: usize, lo: f64, hi: f64| (lo..hi).contains(&(at as f64 + 0.5));
+    let inside = |at: usize, lo: f64, hi: f64| at as f64 + 0.5 > lo + HAIR && at as f64 + 0.5 < hi - HAIR;
     for (y, row) in p.data_mut().as_chunks_mut::<4>().0.chunks_mut(w.max(1)).enumerate() {
         if inside(y, area.y0, area.y1) {
             row.iter_mut().enumerate().filter(|(x, _)| !inside(*x, area.x0, area.x1)).for_each(|(_, px)| *px = [0; 4]);

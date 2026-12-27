@@ -310,7 +310,7 @@ fn text_without_plain_letters_counts_with_its_box() {
 
 /// Under an opaque fill a text's others don't show, at the edges of its letters neither.
 #[test]
-fn a_text_with_two_opaque_fills_is_as_heavy_as_with_one() {
+fn opaque_fills_of_a_text_dont_add_up() {
     let drawn = |fills: usize| {
         let (mut d, page, _) = scene(40.0, 20.0, |n, t| {
             t.system_text = true;
@@ -321,5 +321,56 @@ fn a_text_with_two_opaque_fills_is_as_heavy_as_with_one() {
         }
         render_view(&d, page, &VIEW, &Options::default()).unwrap()
     };
-    assert!(drawn(1).data() == drawn(2).data());
+    // More than one are drawn as a shape: two are as heavy as three.
+    assert!(drawn(2).data() == drawn(3).data());
+}
+
+/// On a page the system draws, a blurred backdrop is cut by the letters as designed, and those of a text with more than
+/// one fill are drawn so: they move with their box. With one fill they stand on whole pixels.
+#[test]
+fn letters_drawn_as_shapes_move_with_their_box() {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::{Blur, Effect, EffectKind};
+    let drawn = |y: f64, fills: usize, blurred: bool| {
+        let (mut d, p, id) = scene(40.0, y, |n, t| {
+            t.system_text = true;
+            n.fills = vec![Paint { opacity: if blurred { 0.1 } else { 0.5 }, ..Paint::solid(Color::WHITE) }; fills];
+            if blurred {
+                n.effects = vec![Effect { kind: EffectKind::BackgroundBlur(Blur::uniform(8.0)), visible: true }];
+            }
+        });
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(p).unwrap().kind {
+            *system_drawing = true;
+        }
+        for x in 0..25 {
+            let s = d.create(p, NodeKind::Rectangle, "Stripe", f64::from(x) * 4.0, 0.0, 2.0, 100.0).unwrap();
+            d.get_mut(s).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        }
+        d.reorder(id, 25).unwrap();
+        render_view(&d, p, &VIEW, &Options { lod: false, ..Options::default() }).unwrap()
+    };
+    let off = |fills, blurred| {
+        let (a, b) = (drawn(20.1, fills, blurred), drawn(20.3, fills, blurred));
+        a.data().iter().zip(b.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    };
+    if drawn(20.0, 1, false).data() == drawn(20.0, 0, false).data() {
+        return; // No font.
+    }
+    assert_eq!(off(1, false), 0);
+    assert!(off(2, false) > 10 && off(1, true) > 10);
+}
+
+/// An emoji's picture starts on a whole pixel from the top.
+#[test]
+fn an_emoji_starts_on_a_whole_pixel() {
+    let (d, _, id) = scene(21.0, 20.0, |_, t| t.system_text = true);
+    let mut n = d.node(id).unwrap().clone();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("not a text") };
+    t.characters = "\u{1F600}".into();
+    let (layout, _) = figcraft_text::layout_node(&n).unwrap();
+    for y in [0.0, 0.3, 0.6] {
+        let Some((_, place)) = layout.glyphs.first().and_then(|g| g.pixel_picture(Affine::translate((0.0, y)))) else { return };
+        let top = place.as_coeffs()[5];
+        assert!((top - top.round()).abs() < 1e-9, "{y}: {top}");
+    }
 }

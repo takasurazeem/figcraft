@@ -227,3 +227,58 @@ fn a_shadow_is_coloured_before_it_is_cut_under_a_fill_that_blends() {
     // A level apart here and there, each a share cut to a whole one of its own.
     assert!(plain != blends && plain.iter().zip(&blends).all(|(a, b)| a.abs_diff(*b) <= 1), "{plain:?} {blends:?}");
 }
+
+/// The green of the pixel that the left side of a white frame crosses in the middle, half way down, with a sharp black
+/// inner shadow a pixel down.
+fn beside_a_shadow_that_moves_down(clip: bool, shadow: bool) -> u8 {
+    let mut d = Document::new("framed");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let id = d.create(page, NodeKind::Frame, "Frame", 4.5, 4.0, 20.0, 16.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    (n.fills, n.clip) = (vec![Paint::solid(Color::WHITE)], clip);
+    let s = Shadow { color: Color::BLACK, offset: (0.0, 1.0), radius: 0.0, spread: 0.0, ..Shadow::default() };
+    n.effects = vec![Effect { kind: EffectKind::InnerShadow(s), visible: shadow }];
+    let opts = Options { background: Some(Color::WHITE), lod: false, ..Default::default() };
+    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 32, height: 24 }, &opts).unwrap();
+    pix.pixel(4, 12).unwrap().green()
+}
+
+/// A shadow in a frame that clips comes from no further out at a side than it moves that way: one that only moves down
+/// leaves the upright sides alone, also where they cross a pixel. In other shapes a part of it shows there.
+#[test]
+fn an_inner_shadow_that_moves_down_leaves_a_frames_sides() {
+    assert_eq!(beside_a_shadow_that_moves_down(true, true), beside_a_shadow_that_moves_down(true, false));
+    assert!(beside_a_shadow_that_moves_down(false, true) < beside_a_shadow_that_moves_down(false, false) - 20);
+}
+
+/// A shadow that is narrower than what casts it leaves a strip of the shape's edge free, where it shows through a
+/// translucent fill. An instance without its symbol's fills hides it there as well.
+#[test]
+fn an_instance_without_fills_hides_its_shadow() {
+    let edge = |instance: bool| {
+        let mut d = Document::new("unfilled");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let id = d.create(page, NodeKind::Frame, "Frame", 10.0, 10.0, 30.0, 30.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        if instance {
+            n.kind = NodeKind::Instance { component: id, props: Default::default() };
+        }
+        n.fills = vec![Paint { opacity: 0.0, ..Paint::solid(Color::WHITE) }];
+        let s = Shadow { color: Color::BLACK, offset: (2.0, 0.0), radius: 0.0, spread: -1.0, from_outline: true, ..Shadow::default() };
+        let blur = EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(2.0));
+        n.effects = [EffectKind::DropShadow(s), blur].map(|kind| Effect { kind, visible: true }).to_vec();
+        let opts = Options { background: Some(Color::TRANSPARENT), lod: false, ..Default::default() };
+        let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 50, height: 50 }, &opts).unwrap();
+        // Past the right side, and all the pixels inside.
+        let inside = (10..40).flat_map(|y| (10..40).map(move |x| (x, y))).map(|(x, y)| u32::from(pix.pixel(x, y).unwrap().alpha())).sum::<u32>();
+        (pix.pixel(40, 25).unwrap().alpha(), inside)
+    };
+    assert_eq!(edge(true), (255, 0));
+    assert_eq!(edge(false).0, 255);
+}

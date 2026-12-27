@@ -1,9 +1,9 @@
-//! Dashes round closed shapes as the system's own graphics (Core Graphics) place them, on pages that come from an app
+//! Dashes round closed shapes and along open lines as the system's own graphics (Core Graphics) place them, on pages that come from an app
 //! that draws with it: it measures a curve along straight pieces, so a dashed border comes round each corner a fifth of
 //! a pixel shorter than the corner is long, and what is after it moves by as much. The rule was measured on what that
 //! public framework makes of a path with dashes.
 
-use figcraft_doc::{StrokeAlign, StrokeProps};
+use figcraft_doc::{StrokeAlign, StrokeCap, StrokeProps};
 use figcraft_geom::BezPath;
 use figcraft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Vec2};
 
@@ -58,7 +58,7 @@ fn cut(s: &PathSeg, len: f64) -> f64 {
     (low + high) / 2.0
 }
 
-/// The dashes of `pattern` along the closed `sub`path, each a line of its own. Along a curve each starts as far from the
+/// The dashes of `pattern` along `sub`, each a line of its own. Along a curve each starts as far from the
 /// curve's start as the ones before it and the gaps come to, and is as long as it should be from there.
 fn dashes(sub: &BezPath, pattern: &[f64], out: &mut BezPath) {
     let Some(&first) = pattern.first() else { return };
@@ -91,16 +91,27 @@ fn dashes(sub: &BezPath, pattern: &[f64], out: &mut BezPath) {
     }
 }
 
-/// [`crate::stroke_outline`] of a closed shape with the dashes where the system puts them. `None` for a stroke without
-/// dashes, one with more than are drawn, and one of a kind the system has none of.
-pub fn system_dash_outline(path: &BezPath, props: &StrokeProps) -> Option<BezPath> {
+/// The dashes of a stroke, each a line of its own.
+pub struct Dashes {
+    pub lines: BezPath,
+    /// The stroke each of `lines` has, without dashes.
+    pub stroke: StrokeProps,
+    /// The side of the path the stroke is on: an open line has it along its middle.
+    pub align: StrokeAlign,
+}
+
+/// The dashes of `props` along `path` where the system puts them. `None` for a stroke without dashes, one with more than
+/// are drawn, one of a kind the system has none of, and lines of which some are open and some closed.
+pub fn system_dashes(path: &BezPath, props: &StrokeProps) -> Option<Dashes> {
     let plain = props.profile().is_none() && props.brush.is_none() && props.dynamic.is_none() && props.sides.is_none();
     if !plain || !(props.weight.is_finite() && props.weight > 0.0) || !crate::finite(path) {
         return None;
     }
     let pattern = crate::stroke_dashes(path, props)?;
     let subs = figcraft_geom::split_subpaths(path);
-    if !subs.iter().all(|s| matches!(s.elements().last(), Some(PathEl::ClosePath))) {
+    let open = subs.iter().filter(|s| !matches!(s.elements().last(), Some(PathEl::ClosePath))).count();
+    let of_dashes = |c: StrokeCap| matches!(c, StrokeCap::None | StrokeCap::Round | StrokeCap::Square);
+    if open > 0 && !(open == subs.len() && of_dashes(props.cap_start) && of_dashes(props.cap_end)) {
         return None;
     }
     let mut lines = BezPath::new();
@@ -108,10 +119,16 @@ pub fn system_dash_outline(path: &BezPath, props: &StrokeProps) -> Option<BezPat
         dashes(sub, &pattern, &mut lines);
     }
     let [start, end] = props.band_caps();
-    let solid = StrokeProps { dashes: Vec::new(), dash_cap: None, cap_start: start, cap_end: end, ..props.clone() };
-    let centred = |width: f64| crate::stroke_center(&lines, width, &solid);
+    let stroke = StrokeProps { dashes: Vec::new(), dash_cap: None, cap_start: start, cap_end: end, ..props.clone() };
+    Some(Dashes { lines, stroke, align: if open == 0 { props.align } else { StrokeAlign::Center } })
+}
+
+/// [`crate::stroke_outline`] with the dashes where the system puts them ([`system_dashes`]).
+pub fn system_dash_outline(path: &BezPath, props: &StrokeProps) -> Option<BezPath> {
+    let Dashes { lines, stroke, align } = system_dashes(path, props)?;
+    let centred = |width: f64| crate::stroke_center(&lines, width, &stroke);
     let cut = |op| crate::clip(centred(props.weight * 2.0), path, false, op);
-    Some(match props.align {
+    Some(match align {
         StrokeAlign::Center => centred(props.weight),
         StrokeAlign::Inside => cut(linesweeper::BinaryOp::Intersection),
         StrokeAlign::Outside => cut(linesweeper::BinaryOp::Difference),

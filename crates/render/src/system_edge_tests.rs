@@ -105,3 +105,26 @@ fn a_path_far_away_covers_as_much() {
         assert_eq!(cover(by), cover(0), "{by}");
     }
 }
+
+/// A dashed border outside a shape is a line twice as wide that the shape hides: in a pixel its edge crosses, the line's
+/// share and what the shape leaves multiply, as for one without dashes.
+#[test]
+fn dashes_outside_a_shape_are_cut_by_it() {
+    if !figcraft_text::system_ink() {
+        return;
+    }
+    let mut d = Document::new("dashes");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let id = d.create(page, NodeKind::Rectangle, "Box", 5.0 + 2.0 / 3.0, 4.0, 16.0, 16.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    (n.fills, n.strokes) = (vec![], vec![Paint::solid(Color::BLACK)]);
+    (n.stroke.weight, n.stroke.align, n.stroke.dashes) = (0.5, figcraft_doc::StrokeAlign::Outside, vec![4.0, 4.0]);
+    let opts = Options { background: Some(Color::TRANSPARENT), lod: false, ..Default::default() };
+    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 32, height: 24 }, &opts).unwrap();
+    let most = (4..20).map(|y| pix.pixel(5, y).unwrap().alpha()).max().unwrap();
+    // The line covers 5/6 of it, the shape a third.
+    assert!((f64::from(most) / 255.0 - 5.0 / 9.0).abs() < 0.01, "{most}");
+}

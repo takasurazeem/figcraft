@@ -37,10 +37,22 @@ fn dashes_after_a_corner_lie_further_on() {
     let plain = crate::stroke_outline(&shape, &props, true);
     assert!((own.area().abs() - plain.area().abs()).abs() < 2.0);
     assert_ne!(own.elements().len(), 0);
-    // Solid lines and open ones are left alone.
+    // Solid lines are left alone.
     assert!(system_dash_outline(&shape, &StrokeProps { dashes: vec![], ..props.clone() }).is_none());
-    let mut open = figcraft_geom::BezPath::new();
-    open.move_to((0.0, 0.0));
-    open.line_to((50.0, 0.0));
-    assert!(system_dash_outline(&open, &props).is_none());
+}
+
+/// Along an open line the dashes start with a whole one at its start, wherever they end.
+#[test]
+fn dashes_along_an_open_line_start_whole() {
+    use figcraft_doc::StrokeCap;
+    let mut line = figcraft_geom::BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((21.0, 0.0));
+    let props = StrokeProps { weight: 2.0, align: StrokeAlign::Inside, dashes: vec![4.0, 6.0], ..Default::default() };
+    let own = super::system_dashes(&line, &props).unwrap();
+    assert_eq!(own.align, StrokeAlign::Center);
+    let ends: Vec<_> = figcraft_geom::split_subpaths(&own.lines).iter().map(|d| (d.bounding_box().x0, d.bounding_box().x1)).collect();
+    assert_eq!(ends, [(0.0, 4.0), (10.0, 14.0), (20.0, 21.0)]);
+    // One that ends in an arrow isn't the system's.
+    assert!(super::system_dashes(&line, &StrokeProps { cap_end: StrokeCap::LineArrow, ..props }).is_none());
 }

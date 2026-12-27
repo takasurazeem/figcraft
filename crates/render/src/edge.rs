@@ -33,6 +33,8 @@ pub(crate) struct Surface<'a> {
     /// Cut each inner shadow by the outline on its own, over what the outline left of the fills, as
     /// the system's graphics do: along the edge their alphas add up.
     pub apart: bool,
+    /// Draws the fills and what lies under them as without contents, where each of them meets the edge on its own.
+    pub each: Option<&'a dyn Fn(&mut Pixmap)>,
     /// The image all this ends up on ([`Image`]).
     pub on: Option<Image>,
 }
@@ -80,7 +82,8 @@ impl Surface<'_> {
             fills(drawn, everywhere, at);
         };
         let clip = || Mask::from_pixmap(cover.as_ref(), MaskType::Alpha);
-        let Some(inner) = self.inner.filter(|_| self.apart) else {
+        let inner = self.inner.filter(|_| self.apart);
+        if inner.is_none() && self.each.is_none() {
             return through(pix, &cover, (x, y), xf, |below, drawn, everywhere, at| {
                 paint(drawn, everywhere, at);
                 if let Some(f) = self.inner {
@@ -90,7 +93,7 @@ impl Surface<'_> {
                     f(drawn, at, below, (x, y), &clip());
                 }
             });
-        };
+        }
         // What the frame clips is cut with the fills, whatever the shadows left along the edge.
         let (mut before, mut held) = (None, None);
         if self.contents.is_some() {
@@ -100,10 +103,14 @@ impl Surface<'_> {
                 return false;
             }
         }
-        if !through(pix, &cover, (x, y), xf, |_, drawn, everywhere, at| paint(drawn, everywhere, at)) {
+        if let Some(each) = self.each {
+            each(pix);
+        } else if !through(pix, &cover, (x, y), xf, |_, drawn, everywhere, at| paint(drawn, everywhere, at)) {
             return false;
         }
-        inner(pix, (0, 0), false);
+        if let Some(inner) = inner {
+            inner(pix, (0, 0), false);
+        }
         if let (Some(contents), Some(before), Some(everywhere)) = (self.contents, before, everywhere(&cover, xf, (x, y))) {
             let at = Affine::translate((-f64::from(x), -f64::from(y))) * xf;
             let mut whole = before.clone();
@@ -111,7 +118,9 @@ impl Surface<'_> {
             // Inside, the shadows lie over the fills; along the edge the contents see the fills alone.
             // Past it, where the outline has yet to cut either, both go on.
             let mut past = whole.clone();
-            inner(&mut past, (-x, -y), true);
+            if let Some(inner) = inner {
+                inner(&mut past, (-x, -y), true);
+            }
             let mut drawn = before.clone();
             for (((d, w), c), p) in drawn
                 .data_mut()
@@ -122,7 +131,7 @@ impl Surface<'_> {
                 .zip(cover.data().as_chunks::<4>().0)
                 .zip(copy(pix, area).iter().flat_map(|p| p.data().as_chunks::<4>().0.to_vec()))
             {
-                *d = if alpha(c) == 255 { p } else { *w };
+                *d = if alpha(c) == 255 || self.each.is_some() { p } else { *w };
             }
             for ((d, o), c) in
                 drawn.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(past.data().as_chunks::<4>().0).zip(cover.data().as_chunks::<4>().0)
@@ -141,6 +150,8 @@ impl Surface<'_> {
                 for (((to, d), w), (b, c)) in row.iter_mut().skip(x as usize).zip(drawn).zip(was).zip(before.iter().zip(cover)) {
                     if d != w {
                         let c = alpha(c);
+                        // Over what the edge left of the fills, or, cut with them, in their place.
+                        let b = if self.each.is_some() { *to } else { *b };
                         *to = std::array::from_fn(|i| ((u32::from(b[i]) * (255 - c) + u32::from(d[i]) * c + 127) / 255) as u8);
                     }
                 }

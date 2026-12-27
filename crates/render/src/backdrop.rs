@@ -220,13 +220,43 @@ pub fn replace_backdrop(n: &Node) -> bool {
     matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) && has_effects(n)
 }
 
+/// Whether what is drawn over `under` goes into a layer of its own, with nothing of the page in it.
+pub fn is_apart(under: Option<&Under>) -> bool {
+    std::iter::successors(under, |u| u.below).any(|u| !u.replaces)
+}
+
+/// Takes from the first column and row of `cover` (`stride` numbers to a pixel) under `shape` (`xf`: local → its
+/// pixels) their share of a pixel once more: the system's picture of a blurred backdrop starts between two pixels, as
+/// the shape does, and ends on a whole one. That shows where the picture lies on nothing.
+pub fn soften_start(cover: &mut [u8], (width, stride): (usize, usize), (shape, xf): (&Outline, Affine)) {
+    use figcraft_geom::Shape;
+    let b = figcraft_geom::transform_rect_bbox(xf, shape.0.bounding_box());
+    let part = |v: f64| {
+        let whole = (v + 1e-3).floor();
+        (whole, 1.0 - (v - whole).max(0.0))
+    };
+    let ((x, across), (y, down)) = (part(b.x0), part(b.y0));
+    for (i, row) in cover.chunks_exact_mut(width * stride).enumerate() {
+        for (k, px) in row.chunks_exact_mut(stride).enumerate() {
+            let share = if k as f64 == x { across } else { 1.0 } * if i as f64 == y { down } else { 1.0 };
+            if share < 1.0 {
+                px.iter_mut().for_each(|v| *v = (f64::from(*v) * share).round() as u8);
+            }
+        }
+    }
+}
+
 /// Put the blurred `back` in the place of the pixels of `dst` at `at`, `opacity` of it, through the
-/// layer's `shape` (`xf`: local → the pixels of `back`).
-pub fn put_through(dst: &mut Pixmap, at: (i32, i32), back: &Pixmap, (shape, xf): (&Outline, Affine), opacity: f32) {
+/// layer's `shape` (`xf`: local → the pixels of `back`); `apart`, where `dst` is a layer of its own ([`is_apart`]).
+pub fn put_through(dst: &mut Pixmap, at: (i32, i32), back: &Pixmap, (shape, xf): (&Outline, Affine), opacity: f32, apart: bool) {
     let Some(cover) = spread_alpha(std::slice::from_ref(shape), 0.0, xf, back.width(), back.height(), true) else { return };
     let Some(size) = tiny_skia::IntSize::from_wh(cover.width(), cover.height()) else { return };
     let part = |c: &[u8; 4]| (f32::from(c[3]) * opacity).round() as u8;
-    let Some(mask) = Mask::from_vec(cover.data().as_chunks::<4>().0.iter().map(part).collect(), size) else { return };
+    let mut through: Vec<u8> = cover.data().as_chunks::<4>().0.iter().map(part).collect();
+    if apart {
+        soften_start(&mut through, (cover.width() as usize, 1), (shape, xf));
+    }
+    let Some(mask) = Mask::from_vec(through, size) else { return };
     replace(dst, at, back, Some((&mask, (0, 0))));
 }
 

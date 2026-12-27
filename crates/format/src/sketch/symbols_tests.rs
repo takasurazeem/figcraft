@@ -92,6 +92,42 @@ fn nested_symbol_swap_and_hide() {
     assert!(!nested.visible);
 }
 
+/// Where the symbol swapped in holds an instance of the same symbol as the one before it, by the same name, and both
+/// override the same thing in it, that stays as it was. What only the new one overrides, or in another instance, is its own.
+#[test]
+fn a_swap_keeps_what_an_instance_in_both_overrides() {
+    let key =
+        |id: &str| master(id, id, id, 20.0, 20.0, vec![text(&format!("{id} text"), 0.0, 0.0, 20.0, 20.0, "-", &[(0, 1, "Helvetica", 12.0, BLACK)])]);
+    let on = |id: &str, name: &str, of: &str, v: Option<&str>| {
+        let o = v.map(|v| (format!("{of} text_stringValue"), json!(v)));
+        let mut i = instance(id, of, 0.0, 0.0, 20.0, 20.0, &o.iter().map(|(k, v)| (k.as_str(), v.clone())).collect::<Vec<_>>());
+        i["name"] = json!(name);
+        i
+    };
+    let upper =
+        master("MU", "U", "Upper", 90.0, 20.0, vec![on("u1", "One", "K", Some("A")), on("u2", "Two", "K", None), on("u3", "Three", "K", Some("C"))]);
+    let lower = master(
+        "ML",
+        "L",
+        "Lower",
+        90.0,
+        20.0,
+        vec![on("l1", "One", "K", Some("a")), on("l2", "Two", "K", Some("b")), on("l3", "Three", "O", Some("c"))],
+    );
+    let board = master("MB", "B", "Board", 90.0, 20.0, vec![instance("Pad", "U", 0.0, 0.0, 90.0, 20.0, &[])]);
+    let (doc, _) =
+        open(vec![instance("I", "B", 0.0, 0.0, 90.0, 20.0, &[("Pad_symbolID", json!("L"))])], vec![key("K"), key("O"), upper, lower, board]);
+    let (i, _) = instance_of(&doc, "I");
+    let texts: Vec<_> = ["One", "Two", "Three"]
+        .iter()
+        .map(|n| {
+            let held = doc.subtree(inside(&doc, i, n).id);
+            held.into_iter().filter_map(|t| doc.node(t)).find(|t| matches!(t.kind, NodeKind::Text(_))).map(|t| chars(t).to_string()).unwrap()
+        })
+        .collect();
+    assert_eq!(texts, ["A", "b", "c"]);
+}
+
 #[test]
 fn nested_path_override() {
     let inner = master("MB", "SB", "Badge", 50.0, 20.0, vec![text("Count", 0.0, 0.0, 50.0, 20.0, "1", &[(0, 1, "Helvetica", 12.0, BLACK)])]);

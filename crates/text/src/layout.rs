@@ -616,7 +616,8 @@ fn shape_text(text: &TextData) -> ShapedText {
         stand_in |= own.is_none();
         let namesakes = own.as_ref().map_or_else(Vec::new, |f| dbw.namesakes(f, &s.font_style));
         faces.push(own.or_else(|| dbw.stand_in(&s.font_family, &s.font_style)));
-        style_fallbacks.push(namesakes.into_iter().chain(dbw.fallbacks_for(&s.font_style)).collect());
+        let kana = kana_style(text, &chars, &s.font_style).and_then(|style| dbw.fallback_face(KANA_FAMILY, style));
+        style_fallbacks.push(namesakes.into_iter().chain(kana.filter(|f| f.family == KANA_FAMILY)).chain(dbw.fallbacks_for(&s.font_style)).collect());
     }
     // Colour emoji are their own, large faces (Apple Color Emoji is ~180 MB): they are read only
     // for a text with emoji, or with characters nothing above covers.
@@ -624,13 +625,14 @@ fn shape_text(text: &TextData) -> ShapedText {
         |c: char| is_line_break(c) || c == SOFT_HYPHEN || faces.iter().flatten().any(|f| f.has_char(c)) || fallbacks.iter().any(|f| f.has_char(c));
     let emoji = if chars.iter().any(|c| is_emoji(*c) || !covered(*c)) { dbw.emoji_fallbacks() } else { Vec::new() };
     fallbacks.extend(emoji.iter().cloned());
-    // The faces symbols of private use come from.
+    // The faces symbols of private use come from: the document's own fonts, then the system's.
     let lacks = |c: char| SYMBOLS.contains(&c) && faces.iter().flatten().any(|f| !f.has_char(c));
-    let symbols: Vec<Arc<Face>> = if text.system_text && chars.iter().any(|c| lacks(*c)) {
+    let (own_symbols, symbols) = if text.system_text && chars.iter().any(|c| lacks(*c)) {
         let first = dbw.find(SYMBOLS_FAMILY, "Regular").filter(|f| f.family == SYMBOLS_FAMILY);
-        first.iter().cloned().chain(first.as_ref().map_or_else(Vec::new, |f| dbw.namesakes(f, "Regular"))).collect()
+        let rest = first.as_ref().map_or_else(Vec::new, |f| dbw.namesakes(f, "Regular"));
+        (dbw.own_faces(), first.into_iter().chain(rest).collect())
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     drop(dbw);
 
@@ -693,7 +695,12 @@ fn shape_text(text: &TextData) -> ShapedText {
             if let Some([c]) = chars.get(i..to)
                 && SYMBOLS.contains(c)
                 && !primary.has_char(*c)
-                && let Some(f) = symbols.iter().find(|f| f.has_char(*c))
+                && let Some(f) = {
+                    // Of its own fonts with it, the one nearest in weight (seen once, with two to pick from).
+                    let weight = figcraft_doc::style_weight(&style.font_style);
+                    let near = own_symbols.iter().filter(|f| f.has_char(*c)).min_by_key(|f| f.weight.abs_diff(weight));
+                    near.or_else(|| symbols.iter().find(|f| f.has_char(*c)))
+                }
             {
                 return f.clone();
             }
@@ -760,8 +767,18 @@ fn shape_text(text: &TextData) -> ShapedText {
 const SIGNS: std::ops::RangeInclusive<char> = '\u{2190}'..='\u{27BF}';
 const SIGNS_FAMILY: &str = "Lucida Grande";
 
-/// The private characters the system's symbols have, which macOS takes from the regular style of [`SYMBOLS_FAMILY`]
-/// where a text's own font, of whatever style, has none.
+/// The face the system's text drawing takes kana from that a font lacks.
+const KANA_FAMILY: &str = "Hiragino Sans";
+
+/// The style of [`KANA_FAMILY`] for the kana (and their marks) of `chars` beside a font of `style`, in a text the system
+/// draws; `None` without any.
+fn kana_style(text: &TextData, chars: &[char], style: &str) -> Option<&'static str> {
+    let kana = text.system_text && chars.iter().any(|c| ('\u{3040}'..='\u{30FF}').contains(c));
+    kana.then_some(if figcraft_doc::style_weight(style) >= 600 { "W6" } else { "W3" })
+}
+
+/// The private characters the system's symbols have, which macOS takes from another font of the document where a text's
+/// own has none, then from the regular style of [`SYMBOLS_FAMILY`].
 const SYMBOLS: std::ops::RangeInclusive<char> = '\u{100000}'..='\u{10FFFD}';
 const SYMBOLS_FAMILY: &str = "SF Compact";
 

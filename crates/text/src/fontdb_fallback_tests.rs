@@ -361,6 +361,36 @@ fn apple_symbols_fall_back_to_sf_pro_or_the_system_font_it_names() {
     assert_ne!(gid, 0);
 }
 
+/// The faces the characters of `text`, one the system draws, come from.
+fn system_faces(text: &str, family: &str) -> Vec<(String, String)> {
+    let mut t = figcraft_doc::TextData::new(text);
+    (t.system_text, t.style.font_family) = (true, family.into());
+    let laid = crate::layout::layout(&t, None, None);
+    laid.glyphs.iter().map(|g| (g.face.family.clone(), g.face.style.clone())).collect()
+}
+
+/// A symbol of private use that a text's font lacks comes from the document's own fonts first.
+#[test]
+fn a_symbol_comes_from_the_documents_own_fonts() {
+    for (family, extra) in [("Own Letters", None), ("Own Symbols", Some('\u{100F0D}'))] {
+        crate::fontdb::load_font_bytes(synthetic_font_mapping(family, 500, &[], &[], extra));
+    }
+    let faces = system_faces("a\u{100F0D}", "Own Letters");
+    assert_eq!(faces.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["Own Letters", "Own Symbols"]);
+}
+
+/// Kana a font lacks come from the face the system takes them from, where it is installed.
+#[test]
+fn kana_come_from_the_systems_face() {
+    crate::scan_system_fonts();
+    if !crate::fontdb::db().read().unwrap().has_family("Hiragino Sans") {
+        return;
+    }
+    crate::fontdb::load_font_bytes(synthetic_font_mapping("Own Letters", 500, &[], &[], None));
+    let faces = system_faces("a\u{30FB}", "Own Letters");
+    assert_eq!(faces.get(1), Some(&("Hiragino Sans".into(), "W3".into())));
+}
+
 #[test]
 fn families_naming_the_faces_of_one_file_share_its_bytes() {
     // Noto Sans CJK SC and KR are faces of the same collections.

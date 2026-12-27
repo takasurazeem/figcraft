@@ -269,24 +269,25 @@ fn scaled_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), within: tiny_s
     let takes = |placed| crate::resample::takes(device.pre_concat(placed));
     let (image, transform) = crate::paint::whole_image(img, (w, h), ctx.time, ctx.doc, takes)?;
     let covers = crate::paint::covers_box(img, f64::from(image.width()), f64::from(image.height()), w, h);
-    let (image, transform) = as_drawn(ctx, img, image, transform);
+    let drawing = as_drawn(ctx, img, &image, transform);
+    // A drawing ends where it ends, also within a pixel that the outline covers no more of: that has its share of both.
+    let ends = drawing.is_some();
+    let (image, transform) = drawing.unwrap_or((image, transform));
     on_device_pixels(within, xf, limit, p.opacity.clamp(0.0, 1.0), |device, area, clip| {
-        crate::resample::system(&image, device.pre_concat(transform), area, clip, covers)
+        let clip = if ends { clip.round_out().map_or(clip, |r| r.to_rect()) } else { clip };
+        crate::resample::system(&image, device.pre_concat(transform), area, clip, covers && !ends)
     })
 }
 
-/// `image`, placed by `to_box`, that `img` shows. One made from a drawing is as the system has it: the drawing at its own
-/// size, a pixel to a point of what is exported, which is scaled from there as any picture is.
-fn as_drawn(ctx: &Ctx, img: &ImagePaint, image: std::sync::Arc<Pixmap>, to_box: Transform) -> (std::sync::Arc<Pixmap>, Transform) {
-    let own = || {
-        let (w, h) = figcraft_format::drawing::size_of(&ctx.doc.images.get(&img.image)?.bytes()?)?;
-        let side = |v: f64| (v * ctx.scale).round().clamp(1.0, 16_384.0) as u32;
-        let area = IntRect::from_xywh(0, 0, side(w), side(h))?;
-        let less = (area.width() as f32 / image.width() as f32, area.height() as f32 / image.height() as f32);
-        let small = crate::resample::area_averaged(&image, Transform::from_scale(less.0, less.1), area, area.to_rect())?;
-        Some((std::sync::Arc::new(small), to_box.pre_scale(1.0 / less.0, 1.0 / less.1)))
-    };
-    own().unwrap_or((image, to_box))
+/// `image`, placed by `to_box`, that `img` shows, where that was made from a drawing, as the system has it: the drawing
+/// at its own size, a pixel to a point of what is exported, which is scaled from there as any picture is.
+fn as_drawn(ctx: &Ctx, img: &ImagePaint, image: &Pixmap, to_box: Transform) -> Option<(std::sync::Arc<Pixmap>, Transform)> {
+    let (w, h) = figcraft_format::drawing::size_of(&ctx.doc.images.get(&img.image)?.bytes()?)?;
+    let side = |v: f64| (v * ctx.scale).round().clamp(1.0, 16_384.0) as u32;
+    let area = IntRect::from_xywh(0, 0, side(w), side(h))?;
+    let less = (area.width() as f32 / image.width() as f32, area.height() as f32 / image.height() as f32);
+    let small = crate::resample::area_averaged(image, Transform::from_scale(less.0, less.1), area, area.to_rect())?;
+    Some((std::sync::Arc::new(small), to_box.pre_scale(1.0 / less.0, 1.0 / less.1)))
 }
 
 /// Gradient paint `p` of a `w` × `h` box, drawn `within` bounds under `xf` (local → device) on a
@@ -1403,7 +1404,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let shape = letters.clone().or_else(|| node_outline(ctx.doc, n));
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
-    let back_shape = backdrop::shown_through(ctx.doc, n, letters.as_ref());
+    // The system's graphics cut it by a text's letters as designed, wherever the letters themselves go.
+    let back_shape = backdrop::shown_through(ctx.doc, n, letters.as_ref().filter(|_| !ctx.system_drawing));
     // Fills or inner shadows end at the same edge: the outline then cuts them together, by this.
     let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
     let shares_edge = !matches!(n.kind, NodeKind::Group | NodeKind::Text(_)) && (has_inner || n.fills.iter().any(|f| f.visible && f.opacity > 0.0));
@@ -1463,7 +1465,19 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                 }
             }
         };
-        let back = first_back.as_ref().filter(|_| !casts).map(|b| (b, back_cover.as_ref()));
+        let (plain, behind) = match &first_back {
+            Some(back) if !casts => put_together_apart(ctx, n, back, (back_shape.as_ref(), back_cover.as_ref()), lxf),
+            _ => (None, None),
+        };
+        if let Some(b) = behind.as_ref().filter(|_| plain.is_some()) {
+            layer.clone_from(b);
+        }
+        let back = match &behind {
+            Some(_) if plain.is_some() => None,
+            Some(b) => Some((b, None)),
+            None => first_back.as_ref().filter(|_| !casts).map(|b| (b, back_cover.as_ref())),
+        };
+        let n = plain.as_deref().unwrap_or(n);
         let surface = Surface { back, inner: has_inner.then_some(&inner), ..Surface::default() };
         ctx.first_pass(through || onto_backdrop, || draw_content(&sub, &mut layer, n, lxf, depth, surface));
     }
@@ -1475,7 +1489,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let mut unshadowed = if casts && ctx.system_drawing { read_backdrop(pix, back_cover.is_some() || (back_first && swaps)) } else { None };
     if back_first && let Some(b) = unshadowed.take() {
         match back_shape.as_ref().filter(|_| swaps) {
-            Some(shape) => ctx.step(pix, |pix| backdrop::put_through(pix, (lx, ly), &b, (shape, lxf), op)),
+            Some(shape) => ctx.step(pix, |pix| backdrop::put_through(pix, (lx, ly), &b, (shape, lxf), op, backdrop::is_apart(ctx.under))),
             None => ctx.lay(pix, (lx, ly), &cut_by(b, back_cover.as_ref()), op, n.blend),
         }
     }
@@ -1549,25 +1563,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             layer_effects(ctx, &mut c, n, id, lxf);
             c
         });
-        let mut caster = shadow::Caster::new(ctx.doc, n, content.as_ref().unwrap_or(&layer), lxf, ctx.scale, letters.as_ref());
-        caster.on = Some(own);
-        caster.half = ctx.until.is_some();
-        let held = if blended { crate::layer_budget::Held::take(lw, lh, 1) } else { None };
-        let mut group = held.as_ref().and_then(|_| Pixmap::new(lw, lh));
-        for e in n.effects.iter().filter(|e| e.visible) {
-            if let EffectKind::DropShadow(s) = &e.kind
-                && let Some(mut sh) = shadow::drop_shadow(&caster, s)
-            {
-                kept.iter_mut().for_each(|k| k.take(ctx, &mut sh, (lx, ly), s));
-                match group.as_mut() {
-                    Some(g) => ctx.composite(g, (0, 0), &sh, 1.0, s.blend),
-                    None => ctx.lay(pix, (lx, ly), &sh, op, s.blend),
-                }
-            }
-        }
-        if let Some(g) = &group {
-            ctx.lay(pix, (lx, ly), g, op, BlendMode::Normal);
-        }
+        let from = content.as_ref().unwrap_or(&layer);
+        draw_pixel_shadows(ctx, pix, (n, from), (lxf, letters.as_ref()), ((lx, ly), own), (op, blended), kept.as_mut());
     }
     // Its share of the budget is free again for what the content draws.
     drop(kept);
@@ -1612,6 +1609,72 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     } else {
         ctx.composite(pix, (lx, ly), &layer, op, n.blend);
     }
+}
+
+/// `n`'s drop shadows, cast from the pixels it paints (`from`, placed by `lxf` and at `at` on `pix`), onto `pix` at opacity
+/// `op`: as one group where they are `blended`. What shows of them behind the layer goes on the backdrop `kept` for it.
+fn draw_pixel_shadows(
+    ctx: &Ctx,
+    pix: &mut Pixmap,
+    (n, from): (&Node, &Pixmap),
+    (lxf, letters): (Affine, Option<&shadow::Outline>),
+    (at, own): ((i32, i32), Image),
+    (op, blended): (f32, bool),
+    mut kept: Option<&mut Kept>,
+) {
+    let mut caster = shadow::Caster::new(ctx.doc, n, from, lxf, ctx.scale, letters);
+    caster.on = Some(own);
+    caster.half = ctx.until.is_some();
+    let (w, h) = (from.width(), from.height());
+    let held = if blended { crate::layer_budget::Held::take(w, h, 1) } else { None };
+    let mut group = held.as_ref().and_then(|_| Pixmap::new(w, h));
+    for e in n.effects.iter().filter(|e| e.visible) {
+        if let EffectKind::DropShadow(s) = &e.kind
+            && let Some(mut sh) = shadow::drop_shadow(&caster, s)
+        {
+            if let Some(k) = &mut kept {
+                k.take(ctx, &mut sh, at, s);
+            }
+            match group.as_mut() {
+                Some(g) => ctx.composite(g, (0, 0), &sh, 1.0, s.blend),
+                None => ctx.lay(pix, at, &sh, op, s.blend),
+            }
+        }
+    }
+    if let Some(g) = &group {
+        ctx.lay(pix, at, g, op, BlendMode::Normal);
+    }
+}
+
+/// In a blend mode of its own, a layer the system draws is put together apart: the picture of what is behind it (`back`, seen
+/// through its shape and what that covers) first, then a fill that blends, plainly over that. The layer with such fills
+/// plain, and the picture as it goes under them; `None` where they are as in any layer.
+fn put_together_apart(
+    ctx: &Ctx,
+    n: &Node,
+    back: &Pixmap,
+    (shape, cover): (Option<&shadow::Outline>, Option<&Pixmap>),
+    lxf: Affine,
+) -> (Option<Box<Node>>, Option<Pixmap>) {
+    let normal = |b: BlendMode| matches!(b, BlendMode::Normal | BlendMode::PassThrough);
+    if !ctx.system_drawing || normal(n.blend) {
+        return (None, None);
+    }
+    let plain = n.fills.iter().any(|f| f.visible && !normal(f.blend)).then(|| {
+        let mut plain = Box::new(n.clone());
+        plain.fills.iter_mut().for_each(|f| f.blend = BlendMode::Normal);
+        plain
+    });
+    if plain.is_none() && cover.is_some() {
+        return (None, None);
+    }
+    let mut behind = back.clone();
+    if let Some(shape) = shape {
+        behind = cut_by(behind, cover);
+        let row = behind.width() as usize;
+        backdrop::soften_start(behind.data_mut(), (row, 4), (shape, lxf));
+    }
+    (plain, Some(behind))
 }
 
 /// The drop shadows of `n` that `outlines` cast, straight onto `pix`.
@@ -1722,7 +1785,7 @@ fn draw_inner_shadows(
     lxf: Affine,
     uncut: bool,
 ) {
-    let system = ctx.shadows_on(on);
+    let system = ctx.shadows_on(on).framed(n.clip && n.kind.is_frame_like());
     let cast = if uncut { shadow::inner_shadow_uncut } else { shadow::inner_shadow };
     let shadows = n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::InnerShadow(s) = &e.kind { Some(s) } else { None });
     let shadows = shadows.filter_map(|s| Some((shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, system, s))?, s.blend)));
@@ -2123,9 +2186,12 @@ fn draw_by_the_system(ctx: &Ctx, pix: &mut Pixmap, paints: &[Paint], glyphs: &[&
 }
 
 /// Whether text `n` has its letters on the pixels the system's text drawing puts them on: not where
-/// they follow a path or have a stroke, which follows the outline as designed.
+/// they follow a path or have a stroke, which follows the outline as designed, nor where several fills show in them:
+/// they are drawn as any shape then.
 fn has_letters_on_pixels(n: &Node, t: &figcraft_doc::TextData) -> bool {
-    t.system_text && t.outlined == figcraft_doc::TextOutlined::No && t.path.is_none() && !n.has_visible_stroke()
+    let several = |fills: &[Paint]| fills.iter().filter(|f| f.visible && f.opacity > 0.0).count() > 1;
+    let runs = || t.runs.iter().map(|r| &r.style).chain([&t.style]).filter_map(|s| s.fills.as_ref()).any(|f| several(f));
+    !several(&n.fills) && !runs() && t.system_text && t.outlined == figcraft_doc::TextOutlined::No && t.path.is_none() && !n.has_visible_stroke()
 }
 
 /// The outline of text `n` as its fills draw it at `xf`, where that isn't as designed
@@ -2245,7 +2311,7 @@ fn draw_system_border(ctx: &Ctx, pix: &mut Pixmap, n: &Node, (path, rule): (&Bez
     let image = Image::of(pix, ctx.under);
     let shape = Exact::new(&tp, path, xf).on(image);
     let cut = (how == Border::Over).then_some((shape, rule, n.stroke.align == StrokeAlign::Inside));
-    let line = system_line(n, w * 2.0).map(|line| (shape, line));
+    let line = system_line(&n.stroke, w * 2.0).map(|line| (shape, line));
     let Some((cover, place)) = edge::border(pix, (Exact::new(&area, &band.0, xf).on(image), band.1), line, cut, xf) else { return true };
     paint_border(ctx, pix, n, (&cover, place), area.bounds(), xf)
 }
@@ -2271,7 +2337,7 @@ fn draw_system_line(ctx: &Ctx, pix: &mut Pixmap, n: &Node, path: &BezPath, (area
     {
         return false;
     }
-    let (Some(tp), Some(line)) = (ts_path(path), system_line(n, props.weight)) else { return false };
+    let (Some(tp), Some(line)) = (ts_path(path), system_line(props, props.weight)) else { return false };
     let band = system_band(n, path, props.weight / 2.0).and_then(|(p, rule)| Some((ts_path(&p)?, p, rule)));
     let (around, rule) = band.as_ref().map_or((area.into(), rule), |(t, p, rule)| (Exact::new(t, p, xf), *rule));
     let image = Image::of(pix, ctx.under);
@@ -2281,11 +2347,28 @@ fn draw_system_line(ctx: &Ctx, pix: &mut Pixmap, n: &Node, path: &BezPath, (area
     paint_border(ctx, pix, n, (&cover, place), area.bounds(), xf)
 }
 
-/// The dashes round `n`'s closed outline `path` where the system's graphics put them (cached); `None` where they don't
+/// Draw `n`'s dashed strokes along its lines `path` (a closed shape filled by `rule`) as the system's graphics do: inside
+/// or outside, twice as wide and cut by the outline. False, with nothing drawn, when it can't.
+fn draw_system_dashes(ctx: &Ctx, pix: &mut Pixmap, n: &Node, (path, rule): (&BezPath, FillRule), xf: Affine) -> bool {
+    if !(ctx.system_edges && figcraft_text::system_ink()) || n.stroke.dashes.is_empty() {
+        return false;
+    }
+    let Some(dashes) = figcraft_pathops::system_dash::system_dashes(path, &n.stroke) else { return false };
+    let width = n.stroke.weight * if dashes.align == StrokeAlign::Center { 1.0 } else { 2.0 };
+    let band = figcraft_pathops::stroke_center(&dashes.lines, width, &dashes.stroke);
+    let (Some(shape), Some(lines), Some(area)) = (ts_path(path), ts_path(&dashes.lines), ts_path(&band)) else { return false };
+    let image = Image::of(pix, ctx.under);
+    let cut = (dashes.align != StrokeAlign::Center).then(|| (Exact::new(&shape, path, xf).on(image), rule, dashes.align == StrokeAlign::Inside));
+    let line = system_line(&dashes.stroke, width).map(|line| (Exact::new(&lines, &dashes.lines, xf).on(image), line));
+    let Some((cover, place)) = edge::border(pix, (Exact::new(&area, &band, xf).on(image), FillRule::Winding), line, cut, xf) else { return true };
+    paint_border(ctx, pix, n, (&cover, place), area.bounds(), xf)
+}
+
+/// The dashes along `n`'s outline `path` where the system's graphics put them (cached); `None` where they don't
 /// draw it, or it has none.
-fn system_dashes(ctx: &Ctx, n: &Node, path: &BezPath, closed: bool) -> Option<Arc<BezPath>> {
+fn system_dashes(ctx: &Ctx, n: &Node, path: &BezPath) -> Option<Arc<BezPath>> {
     let props = &n.stroke;
-    if !ctx.system_drawing || !closed || props.dashes.is_empty() {
+    if !ctx.system_drawing || props.dashes.is_empty() {
         return None;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2300,10 +2383,9 @@ fn system_dashes(ctx: &Ctx, n: &Node, path: &BezPath, closed: bool) -> Option<Ar
     Some(out)
 }
 
-/// `n`'s line, `width` wide, for the system to draw; `None` for one with ends it has none of.
-fn system_line(n: &Node, width: f64) -> Option<crate::system_path::Line> {
+/// The line of `props`, `width` wide, for the system to draw; `None` for one with ends it has none of.
+fn system_line(props: &figcraft_doc::StrokeProps, width: f64) -> Option<crate::system_path::Line> {
     use figcraft_doc::StrokeCap;
-    let props = &n.stroke;
     let cap = match props.cap_start {
         StrokeCap::None => tiny_skia::LineCap::Butt,
         StrokeCap::Round => tiny_skia::LineCap::Round,
@@ -2352,6 +2434,18 @@ fn is_one_surface(n: &Node) -> bool {
     fills.peek().is_some()
         && fills.all(|f| plain(f.blend))
         && n.effects.iter().filter(|e| e.visible).all(|e| !matches!(&e.kind, EffectKind::DropShadow(s) if !plain(s.blend)))
+}
+
+/// Whether the bottom fill of `n` is opaque and plain, or all of them are plain: the system's graphics then cut the fills
+/// and what the frame clips at once. Over any other, each fill meets the edge on its own, as without contents, and those are clipped after.
+fn rests_on_a_fill(doc: &Document, n: &Node) -> bool {
+    let shown = || n.fills.iter().filter(|f| f.visible && f.opacity > 0.0);
+    shown().next().is_none_or(|f| shadow::fills_opaque(doc, n, f)) || shown().all(|f| matches!(f.blend, BlendMode::Normal | BlendMode::PassThrough))
+}
+
+/// Whether a layer in `n` shows what lies behind it, blurred or through glass: that goes on past `n`'s edge.
+fn sees_backdrop(doc: &Document, n: &Node) -> bool {
+    doc.subtree(n.id).iter().skip(1).any(|c| doc.node(*c).is_some_and(backdrop::has_effects))
 }
 
 /// Whether several fills of `n` show, one over the other.
@@ -2495,12 +2589,14 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let border = if styled_network.is_some() || splatted { None } else { system_border(ctx, n, closed) };
             // What a frame clips ends at the same edge as its fills. The system's graphics cut them
             // together: a photo filling a rounded frame lets none of its fill through at the corners.
+            let together = !(ctx.system_drawing && clips) || rests_on_a_fill(doc, n);
             let with_contents = ctx.system_drawing
                 && clips
                 && !n.children.is_empty()
                 && !n.hides_contents()
                 && (!(strokes_under && n.has_visible_stroke()) || border == Some(Border::Together))
                 && n.fills.iter().any(|f| f.visible)
+                && (together || sees_backdrop(doc, n))
                 && !clip_covers(n, xf, (pix.width(), pix.height()), ctx.system_edges);
             let bordered = std::cell::Cell::new(false);
             let contents = |p: &mut Pixmap, at: Affine, below: &Pixmap, place: (i32, i32), clip: &Mask| {
@@ -2518,7 +2614,20 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             // The system's graphics cut each fill and inner shadow on its own; as one surface, several fills too, where a
             // plain fill shows and nothing under it blends by a mode of its own.
             let each = ctx.system_drawing && !is_one_surface(n);
-            let surface = Surface { contents: (with_contents || border == Some(Border::Together)).then_some(&contents), apart: each, ..surface };
+            let fills_alone = |pix: &mut Pixmap| {
+                let Some((path, rule)) = &outline else { return };
+                let alone = Surface { back: surface.back, on: surface.on, ..Surface::default() };
+                if !(alone.shares_edge() && cut_surface(ctx, pix, n, alone, path, *rule, xf)) {
+                    alone.draw_back(pix);
+                    fill_outline(ctx, pix, n, &n.fills, path, *rule, xf);
+                }
+            };
+            let surface = Surface {
+                contents: (with_contents || border == Some(Border::Together)).then_some(&contents),
+                apart: each,
+                each: (with_contents && !together).then_some(&fills_alone),
+                ..surface
+            };
             if border == Some(Border::Under)
                 && let Some((path, rule)) = &outline
             {
@@ -2576,7 +2685,10 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     if border == Some(Border::Over) && draw_system_border(ctx, pix, n, (&g, rule), Border::Over, xf) {
                         return;
                     }
-                    let area = system_dashes(ctx, n, &g, closed).unwrap_or_else(|| stroke_area(n, &g, closed));
+                    if draw_system_dashes(ctx, pix, n, (&g, rule), xf) {
+                        return;
+                    }
+                    let area = system_dashes(ctx, n, &g).unwrap_or_else(|| stroke_area(n, &g, closed));
                     if let Some(tp) = ts_path(&area) {
                         if draw_system_line(ctx, pix, n, &g, (&tp, stroke_rule(n, closed)), xf) {
                             return;
@@ -2862,6 +2974,16 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
     }
     // The system's graphics cut each step drawn inside by the clip's edge on its own.
     let mut mask = mask;
+    // The box of an instance of a symbol that is a frame (its corners are those of one) cuts what is in it twice: for the
+    // symbol and for the instance.
+    if ctx.system_edges
+        && square_aligned
+        && n.corners.smooth_by_side
+        && matches!(n.kind, NodeKind::Instance { .. })
+        && let Some(m) = &mut mask
+    {
+        m.data_mut().iter_mut().for_each(|v| *v = (u32::from(*v) * u32::from(*v) / 255) as u8);
+    }
     let cut = mask.as_mut().filter(|_| ctx.system_edges && !ctx.casting).map(|m| crate::steps::Cut::take(m, (lx, ly), ctx.under, ctx.cut));
     {
         let under = Under { clip: mask.as_ref(), replaces: true, ..Under::new(pix, (lx, ly), ctx.under) };

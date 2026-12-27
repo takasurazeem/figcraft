@@ -1288,6 +1288,11 @@ impl FontDb {
         self.best(family, style)
     }
 
+    /// The faces loaded explicitly: a document's own fonts.
+    pub fn own_faces(&self) -> Vec<Arc<Face>> {
+        self.faces.iter().filter(|f| f.loaded > 0).cloned().collect()
+    }
+
     /// The other loaded faces of the family and style of `face`, the one that ranks first before the
     /// rest: another version of a font may have the characters this one lacks.
     pub fn namesakes(&self, face: &Face, style: &str) -> Vec<Arc<Face>> {
@@ -1512,7 +1517,7 @@ impl FontDb {
     /// the family (Noto Sans CJK is seven files of 16–20 MB, Hiragino Sans ten): a face not read
     /// yet is read only when its style is nearer than every face read already. Used by name, the
     /// family reads its other faces too ([`find`](Self::find)).
-    fn fallback_face(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
+    pub(crate) fn fallback_face(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
         let (family, style) = self.resolve(family, style);
         let key = self.key(&family);
         // A file that can't be read leaves the family without that face: the next nearest is tried

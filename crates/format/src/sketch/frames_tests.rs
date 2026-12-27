@@ -748,6 +748,28 @@ fn an_item_filling_a_stack_that_fits_it_keeps_its_size() {
     }
 }
 
+/// A stack that fits its content keeps its size where it holds nothing, and along itself where an item fills it: that one
+/// has what the others leave.
+#[test]
+fn stacks_that_keep_their_size() {
+    use figcraft_doc::Sizing;
+    let fits = |mut l: Value| {
+        (l["horizontalSizing"], l["verticalSizing"]) = (json!(1), json!(1));
+        l
+    };
+    let sizing = |l: Value| {
+        let outer = stack(frame_group("Outer", 0.0, 0.0, 200.0, 100.0, vec![l]), 1, 0, 0, 0.0, [0.0; 4]);
+        let (doc, _) = open(vec![outer]);
+        let c = &node(&doc, "Row").child_layout;
+        (c.sizing_h, c.sizing_v)
+    };
+    let row = |items: Vec<Value>| fits(stack(frame_group("Row", 0.0, 0.0, 100.0, 40.0, items), 0, 0, 0, 0.0, [10.0; 4]));
+    let item = |fills: i64| with(rect("Item", 10.0, 10.0, 80.0, 20.0), "horizontalSizing", json!(fills));
+    assert_eq!(sizing(row(vec![])), (Sizing::Fixed, Sizing::Fixed));
+    assert_eq!(sizing(row(vec![item(2)])), (Sizing::Fixed, Sizing::Hug));
+    assert_eq!(sizing(row(vec![item(0)])), (Sizing::Hug, Sizing::Hug));
+}
+
 /// A stretching stack (`alignItems` 3) fills its items across, fixed and hugging ones too.
 #[test]
 fn stretching_stacks_fill_items_across() {

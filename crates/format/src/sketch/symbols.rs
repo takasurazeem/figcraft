@@ -447,6 +447,40 @@ pub(super) fn nested(ov: &BTreeMap<String, Value>) -> BTreeMap<&str, Vec<(&str, 
     out
 }
 
+/// What an instance swapped from the symbol `was` to `now` keeps of `was`: where both hold an instance of the same symbol
+/// under the same names, and both override the same thing in it, it stays as `was` has it.
+fn kept_by_swap<'a>(symbols: &'a Symbols, was: &str, now: &str, budget: &mut u64) -> Vec<(String, &'a Value)> {
+    type Held<'a> = BTreeMap<(Vec<&'a str>, &'a str, &'a str), (&'a str, &'a Value)>;
+    fn gather<'a>(layers: &'a [Value], path: &mut Vec<&'a str>, out: &mut Held<'a>, budget: &mut u64) {
+        for l in layers {
+            let Some(left) = budget.checked_sub(1).filter(|_| path.len() < 64) else { return };
+            *budget = left;
+            path.push(str_field(l, "name").unwrap_or(""));
+            if let (Some("symbolInstance"), Some(symbol), Some(id)) = (str_field(l, "_class"), str_field(l, "symbolID"), str_field(l, "do_objectID"))
+            {
+                for o in l.get("overrideValues").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().take(MAX_OVERRIDES) {
+                    if let (Some(name), Some(v), Some(left)) = (str_field(o, "overrideName"), o.get("value"), budget.checked_sub(1)) {
+                        *budget = left;
+                        out.entry((path.clone(), symbol, name)).or_insert((id, v));
+                    }
+                }
+            }
+            gather(super::tree::layers(l), path, out, budget);
+            path.pop();
+        }
+    }
+    let (Some(was), Some(now)) = (symbols.master(was), symbols.master(now)) else { return Vec::new() };
+    let (mut old, mut new) = (Held::new(), Held::new());
+    gather(super::tree::layers(was), &mut Vec::new(), &mut old, budget);
+    gather(super::tree::layers(now), &mut Vec::new(), &mut new, budget);
+    new.into_iter()
+        .filter_map(|(at, (id, v))| {
+            let (_, kept) = old.get(&at).filter(|(_, o)| *o != v)?;
+            Some((format!("{id}/{}", at.2), *kept))
+        })
+        .collect()
+}
+
 /// Apply `ov` to the layers of a master's copy: to the layers it names, and passed on to nested
 /// instances for the layers inside them (an outer override wins over the nested instance's own).
 /// Each override handed to a nested instance costs [`OVERRIDE_COST`] units of `budget` plus its
@@ -467,6 +501,7 @@ pub(super) fn apply(
     for l in layers {
         let Some(id) = str_field(l, "do_objectID").map(str::to_string) else { continue };
         let get = |prop: &str| ov.get(&format!("{id}_{prop}"));
+        let mut kept = Vec::new();
         for sizing in ["horizontalSizing", "verticalSizing"] {
             if let Some(v) = get(sizing).filter(|v| v.is_i64()) {
                 l[sizing] = v.clone();
@@ -477,7 +512,10 @@ pub(super) fn apply(
                 match get("symbolID").map(|v| v.as_str().unwrap_or("")) {
                     Some("") => l["isVisible"] = json!(false),
                     // A swap to a symbol the file doesn't have keeps the original, as in Sketch.
-                    Some(other) if symbols.master(other).is_some() => l["symbolID"] = json!(other),
+                    Some(other) if symbols.master(other).is_some() => {
+                        kept = kept_by_swap(symbols, str_field(l, "symbolID").unwrap_or(""), other, budget);
+                        l["symbolID"] = json!(other);
+                    }
                     _ => {}
                 }
                 // Its fill colours: a tint's when it has that fill, else its master's (handed on).
@@ -495,10 +533,12 @@ pub(super) fn apply(
                     .filter_map(|(k, v)| Some((k.get(id.len()..)?, v)))
                     .collect();
                 let handed = nested.get(id.as_str()).map(Vec::as_slice).unwrap_or_default();
-                let given = own.len() + handed.len();
+                let given = own.len() + handed.len() + kept.len();
                 // Each costs its copy's size: deep chains of large overrides use up the budget.
-                let fits: Vec<(&str, &Value)> = own
-                    .into_iter()
+                let fits: Vec<(&str, &Value)> = kept
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .chain(own)
                     .chain(handed.iter().copied())
                     .take_while(|(_, v)| {
                         let left = budget.checked_sub(OVERRIDE_COST + weight(v, 0));

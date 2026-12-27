@@ -57,7 +57,8 @@ impl<'a> Cut<'a> {
                     && y < h
                     && let Some(v) = edges.data_mut().get_mut((y * w + x) as usize)
                 {
-                    *v = ((u32::from(*v) * u32::from(*k) + 127) / 255) as u8;
+                    // Not to the nearest: the system leaves out what isn't a whole level.
+                    *v = (u32::from(*v) * u32::from(*k) / 255) as u8;
                 }
             }
         }

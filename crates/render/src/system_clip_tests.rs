@@ -85,3 +85,48 @@ fn a_group_with_an_inner_shadow_in_a_clip_is_cut_once() {
     let got = at_the_side(true, shaded);
     assert!((got - 0.5).abs() < 0.01, "{got}");
 }
+
+/// The box of an instance of a symbol that is a frame cuts what is in it for the symbol and for the instance; one of a
+/// symbol without a frame's corners once.
+#[test]
+fn an_instance_of_a_frame_cuts_twice() {
+    for (frame, want) in [(true, 0.25), (false, 0.5)] {
+        let got = at_the_side(true, |d, f| {
+            let n = d.get_mut(f).unwrap();
+            n.kind = NodeKind::Instance { component: f, props: Default::default() };
+            n.corners.smooth_by_side = frame;
+            black(d, f);
+        });
+        assert!((got - want).abs() < 0.01, "{frame}: {got}, not {want}");
+    }
+}
+
+/// Two shares of a pixel, the clip's and the layer's, come to a whole level: the one below.
+#[test]
+fn a_share_of_a_share_rounds_down() {
+    let got = at_the_side(true, |d, f| {
+        d.get_mut(f).unwrap().transform = figcraft_geom::Affine::translate((4.7, 4.0));
+        let id = d.create(f, NodeKind::Rectangle, "Box", 0.0, 0.0, 10.0, 16.0).unwrap();
+        d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    });
+    // 76 of 255 twice: 22.65.
+    assert_eq!((got * 255.0).round() as u8, 22);
+}
+
+/// Fills of a frame that clips meet its edge each on its own where one of them blends and the lowest lets light through;
+/// over an opaque one they are cut together, with what is in the frame.
+#[test]
+fn fills_of_a_clipping_frame_meet_its_edge() {
+    use figcraft_color::BlendMode;
+    let drawn = |lowest: f32| {
+        at_the_side(true, |d, f| {
+            let blends = Paint { blend: BlendMode::PlusLighter, opacity: 0.8, ..Paint::solid(Color::WHITE) };
+            d.get_mut(f).unwrap().fills = vec![Paint { opacity: lowest, ..Paint::solid(Color::BLACK) }, blends];
+            let id = d.create(f, NodeKind::Rectangle, "Box", 8.0, 8.0, 4.0, 4.0).unwrap();
+            d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        })
+    };
+    let (sheer, opaque) = (drawn(0.8), drawn(1.0));
+    assert!((sheer - 0.8).abs() < 0.02, "each half of 0.8: {sheer}");
+    assert!((opaque - 0.5).abs() < 0.02, "half of what they come to: {opaque}");
+}

@@ -132,9 +132,14 @@ fn outlines_with(doc: &Document, n: &Node, fill_counts: fn(&Paint) -> bool, kids
             out.push(((*stroke_area(n, &g, closed)).clone(), stroke_rule(n, closed)));
         }
     }
+    // So they are to the system: the edge they share casts once.
+    let system = out.len() > 1 && doc.system_drawing(n.id);
+    if system && n.stroke.align == figcraft_doc::StrokeAlign::Inside && n.stroke.sides.is_none() {
+        out = node_outline(doc, n).into_iter().collect();
+    }
     // Shrunk, the fill and the stroke are one shape: not each by itself, from the edge they share too.
     if out.len() > 1
-        && drop_shadows(n).any(|s| s.spread < 0.0)
+        && (system || drop_shadows(n).any(|s| s.spread < 0.0))
         && let Some(one) = union(&out)
     {
         out = vec![one];
@@ -187,22 +192,29 @@ pub struct System {
     drawing: bool,
     on: Option<Image>,
     half: bool,
+    /// It is in a frame that clips (see [`inner_shadow`]).
+    framed: bool,
 }
 
 impl From<bool> for System {
     fn from(drawing: bool) -> Self {
-        System { drawing, on: None, half: false }
+        System { drawing, on: None, half: false, framed: false }
     }
 }
 
 impl System {
     pub(crate) fn on(drawing: bool, on: Image) -> Self {
-        System { drawing, on: Some(on), half: false }
+        System { drawing, on: Some(on), half: false, framed: false }
     }
 
     /// For what is drawn again at half the size ([`crate::system_backdrop`]), or not.
     pub(crate) fn halved(self, half: bool) -> Self {
         System { half, ..self }
+    }
+
+    /// For the shadows of a frame that clips what is in it, or not.
+    pub(crate) fn framed(self, framed: bool) -> Self {
+        System { framed, ..self }
     }
 
     /// How wide the box is that softens a shadow of `radius` pixels. At half the size it is half the one for the
@@ -313,6 +325,8 @@ pub struct Caster<'a> {
     pub opacity: f32,
     /// See [`translucent_cover`].
     pub translucent: Option<BezPath>,
+    /// Whether it is a symbol's instance without the symbol's fills: it hides its shadows wherever it is (see [`cut`]).
+    pub(crate) unfilled: bool,
     /// See [`blends_alone`].
     blends: bool,
     /// Its shadows blur as the system's do ([`Document::system_drawing`], [`System::soften`]).
@@ -336,6 +350,15 @@ pub fn hiding_cover(doc: &Document, n: &Node, from_outline: bool) -> Option<Vec<
     let moved = n.effects.iter().any(|e| matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Texture(_)) && e.reach() > 0.0);
     if moved || bare(n) || !drop_shadows(n).any(|s| !s.show_behind && s.from_outline == from_outline) {
         return None;
+    }
+    // The system cuts a shadow by what a shape fills: it shows through a translucent border around that.
+    let filled =
+        || n.fills.iter().any(|f| f.visible && f.opacity > 0.0) && n.has_visible_stroke() && !matches!(n.kind, NodeKind::Text(_) | NodeKind::Group);
+    if doc.system_drawing(n.id)
+        && filled()
+        && let Some(own) = node_outline(doc, n)
+    {
+        return Some(vec![own]);
     }
     cover(doc, n).or_else(|| from_outline.then(|| solid_outline(doc, n)).flatten())
 }
@@ -362,6 +385,7 @@ impl<'a> Caster<'a> {
             solid,
             opacity: n.opacity.clamp(0.0, 1.0),
             translucent,
+            unfilled: system && matches!(n.kind, NodeKind::Instance { .. }) && n.fills.iter().all(|f| !f.visible || f.opacity <= 0.0),
             blends: blends_alone(n),
             system,
             on: None,
@@ -389,7 +413,10 @@ pub fn translucent_cover(doc: &Document, n: &Node) -> Option<BezPath> {
 /// What shows of the shadow `s` that `solid` casts through `xf`, moved by `offset`, round a layer whose
 /// translucent fills cover `cover`: one path, of the box the shadow can reach and the cover, filled
 /// even-odd. A pixel both cover in part keeps what only one of them covers.
-pub fn cut(cover: &BezPath, solid: &[Outline], s: &Shadow, xf: Affine, offset: (f64, f64)) -> Option<BezPath> {
+///
+/// `whole`: the layer hides all it covers, also where the box doesn't reach (a symbol's instance without the symbol's
+/// fills, as the system has it).
+pub fn cut(cover: &BezPath, solid: &[Outline], s: &Shadow, xf: Affine, offset: (f64, f64), whole: bool) -> Option<BezPath> {
     let reach = |(path, rule): &Outline| {
         let own = Shape::bounding_box(path);
         // Grown, corners reach past the spread: as far as their mitres do.
@@ -403,7 +430,13 @@ pub fn cut(cover: &BezPath, solid: &[Outline], s: &Shadow, xf: Affine, offset: (
     let blur = if s.radius.is_finite() { s.radius.max(0.0) } else { 0.0 };
     let area = solid.iter().map(reach).reduce(|a, b| a.union(b))?.inflate(blur, blur);
     let mut path = xf * cover.clone();
-    path.extend((Affine::translate(offset) * xf) * area.to_path(0.1));
+    if whole {
+        let area = figcraft_geom::transform_rect_bbox(Affine::translate(offset) * xf, area);
+        let all = area.union(Shape::bounding_box(&path));
+        path.extend(all.to_path(0.1));
+    } else {
+        path.extend((Affine::translate(offset) * xf) * area.to_path(0.1));
+    }
     Some(path)
 }
 
@@ -412,7 +445,7 @@ pub fn cut(cover: &BezPath, solid: &[Outline], s: &Shadow, xf: Affine, offset: (
 /// included, or (layers that aren't one outline) behind its pixels.
 pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     let (w, h) = (c.layer.width(), c.layer.height());
-    let system = System { drawing: c.system, on: c.on, half: c.half };
+    let system = System { drawing: c.system, on: c.on, half: c.half, framed: false };
     let (dx, dy) = (s.offset.0 * c.scale, s.offset.1 * c.scale);
     let spread = if s.spread.is_finite() { s.spread } else { 0.0 };
     let solid = c.solid.as_deref().filter(|_| s.from_outline);
@@ -431,7 +464,7 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     system.soften(&mut sh, s.radius * c.scale);
     let shown = match (s.show_behind, solid, &c.translucent) {
         (false, Some(outline), Some(cover)) => {
-            let shown = cut(cover, outline, s, c.xf, (dx, dy))?;
+            let shown = cut(cover, outline, s, c.xf, (dx, dy), c.unfilled)?;
             Some(cast_alpha(&[(shown, FillRule::EvenOdd)], 0.0, Affine::IDENTITY, w, h, system, false)?)
         }
         _ => None,
@@ -501,8 +534,11 @@ fn inner_shadow_cut(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
     // shape's edge: its blur falls a little short there.
     let frame = system.drawing.then(|| {
         let shift = Affine::translate((f64::from(pad), f64::from(pad))) * xf;
-        let round = (s.radius.abs() * scale).ceil() + spread.abs() * scale + dx.abs().max(dy.abs());
-        figcraft_geom::transform_rect_bbox(shift, Shape::bounding_box(&shape.0)).inflate(round, round)
+        let round = (s.radius.abs() * scale).ceil() + spread.abs() * scale;
+        let area = figcraft_geom::transform_rect_bbox(shift, Shape::bounding_box(&shape.0)).inflate(round + dx.abs(), round + dy.abs());
+        // To whole pixels, but for a frame that clips: there one that is only half in it isn't.
+        const HAIR: f64 = 1e-6;
+        if system.framed { area } else { area.inflate(-HAIR, -HAIR).expand() }
     });
     inner_from(big, pad, (w, h), scale, system, s, frame, edge)
 }
