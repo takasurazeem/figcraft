@@ -232,3 +232,49 @@ fn what_adds_up_over_a_fill_that_blends_is_cut_first() {
         assert_eq!(shown(blurs, shadowed), 255, "a blur: {blurs}, an inner shadow: {shadowed}");
     }
 }
+
+/// So they do in a frame without a fill: one that takes away from white all over and one that adds light lie on nothing, and
+/// what they come to covers the page. With a fill they reach it.
+#[test]
+fn a_frame_without_a_fill_puts_its_inner_shadows_together() {
+    let shown = |filled: bool| {
+        let (mut d, page) = page();
+        shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], Color { r: 0.4, g: 0.4, b: 0.4, a: 1.0 });
+        let id = d.create(page, NodeKind::Frame, "Frame", 10.0, 10.0, 40.0, 40.0).unwrap();
+        let light = Shadow {
+            color: Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 },
+            offset: (0.0, 6.0),
+            radius: 0.0,
+            blend: figcraft_color::BlendMode::PlusLighter,
+            ..Shadow::default()
+        };
+        let n = d.get_mut(id).unwrap();
+        n.clip = false;
+        n.fills = if filled { vec![Paint { opacity: 0.0, ..Paint::solid(Color::WHITE) }] } else { Vec::new() };
+        n.effects = vec![Effect { kind: EffectKind::InnerShadow(light), visible: true }];
+        crate::render_node(&d, page, 1.0).unwrap().pixel(30, 13).unwrap().red()
+    };
+    assert_eq!((shown(false), shown(true)), (51, 153));
+}
+
+/// Glass in a clip that ends on whole pixels sees what lies past the clip, not nothing: on a plain page it shows that.
+#[test]
+fn glass_at_a_clip_on_whole_pixels_sees_past_it() {
+    let (mut d, page) = page();
+    let grey = Color { r: 0.4, g: 0.4, b: 0.4, a: 1.0 };
+    shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], grey);
+    let clip = d.create(page, NodeKind::Frame, "Clip", 0.0, 40.0, 60.0, 8.0).unwrap();
+    let n = d.get_mut(clip).unwrap();
+    n.clip = true;
+    n.fills.clear();
+    let id = shape(&mut d, clip, NodeKind::Rectangle, [5.0, -30.0, 50.0, 38.0], grey);
+    let n = d.get_mut(id).unwrap();
+    n.fills.clear();
+    let glass = figcraft_doc::Glass { pull: true, depth: 4.0, refraction: 0.4, frost: 3.0, light_intensity: 0.0, ..figcraft_doc::Glass::default() };
+    n.effects = vec![Effect { kind: EffectKind::Glass(glass), visible: true }];
+    let pix = drawn(&d, page);
+    for y in 40..48 {
+        let px = pix.pixel(30, y).unwrap();
+        assert_eq!((px.red(), px.alpha()), (102, 255), "row {y}");
+    }
+}

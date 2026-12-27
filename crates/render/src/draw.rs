@@ -1955,10 +1955,13 @@ fn draw_inner_shadows(
     uncut: bool,
 ) {
     let system = ctx.shadows_on(on).framed(n.clip && n.kind.is_frame_like());
-    // In a frame that is a glass with light, the system draws them by themselves first, and cuts what they come to: their
-    // blend modes reach only each other.
+    // In a frame that is a glass with light, or has no fill where one of them blends, the system draws them by themselves
+    // first, and cuts what they come to: their blend modes reach only each other.
     let lit = |e: &Effect| e.visible && matches!(&e.kind, EffectKind::Glass(g) if g.pull && g.light_intensity > 0.0);
-    let apart = n.kind.is_frame_like() && n.effects.iter().any(lit);
+    let blends =
+        |e: &Effect| e.visible && matches!(&e.kind, EffectKind::InnerShadow(s) if !matches!(s.blend, BlendMode::Normal | BlendMode::PassThrough));
+    let bare = || ctx.system_edges && !n.fills.iter().any(|f| f.visible) && n.effects.iter().any(blends);
+    let apart = n.kind.is_frame_like() && (n.effects.iter().any(lit) || bare());
     let cast = if uncut || apart { shadow::inner_shadow_uncut } else { shadow::inner_shadow };
     let shadows = n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::InnerShadow(s) = &e.kind { Some(s) } else { None });
     let shadows = shadows.filter_map(|s| Some((shape.and_then(|sh| cast(sh, size.0, size.1, lxf, ctx.scale, system, s))?, s.blend)));

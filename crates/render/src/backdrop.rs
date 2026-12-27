@@ -96,7 +96,7 @@ fn clip_at(p: &mut Pixmap, m: &Mask, x: i32, y: i32) {
 /// The backdrop of the `w` × `h` pixel rectangle at `(x, y)` of `pix`: what is drawn on `pix` so
 /// far, over everything under it.
 pub fn backdrop(pix: &Pixmap, under: Option<&Under>, x: i32, y: i32, w: u32, h: u32) -> Option<Pixmap> {
-    onto(copy_rect(pix, x, y, w, h)?, under, x, y)
+    onto(copy_rect(pix, x, y, w, h)?, under, (x, y), (pix.width(), pix.height()))
 }
 
 /// The `w` × `h` pixels of `pix` at `(x, y)` (transparent past its edges).
@@ -118,16 +118,30 @@ pub(crate) fn blended_group<'a>(doc: &'a Document, n: &Node) -> Option<&'a Node>
     std::iter::successors(up(n.parent), |g| up(g.parent)).take(crate::MAX_EXPORT_DEPTH).find(|g| blends(g.blend))
 }
 
-/// `part`, the pixels at `(x, y)` of a surface, composited onto the surfaces `under` it.
-fn onto(mut part: Pixmap, under: Option<&Under>, x: i32, y: i32) -> Option<Pixmap> {
+/// `part`, the pixels at `(x, y)` of a surface of `size`, composited onto the surfaces `under` it.
+fn onto(mut part: Pixmap, under: Option<&Under>, (x, y): (i32, i32), size: (u32, u32)) -> Option<Pixmap> {
     let Some(u) = under else { return Some(part) };
     let (w, h) = (part.width(), part.height());
     let (ux, uy) = (x.checked_add(u.at.0)?, y.checked_add(u.at.1)?);
     if u.replaces {
         // `part` takes the place of `u.pix`'s pixels through the clip, then goes where they go.
         let mut merged = copy_rect(u.pix, ux, uy, w, h)?;
-        replace(&mut merged, (0, 0), &part, u.clip.map(|m| (m, (x, y))));
-        return onto(merged, u.below, ux, uy);
+        match u.clip {
+            Some(m) => replace(&mut merged, (0, 0), &part, Some((m, (x, y)))),
+            // As far as the surface goes: round it, what is below stays.
+            None => {
+                let rows = (0..i64::from(h)).filter(|r| (0..i64::from(size.1)).contains(&(r + i64::from(y))));
+                let (first, end) = (i64::from(x.saturating_neg()).max(0), (i64::from(size.0) - i64::from(x)).min(i64::from(w)));
+                for r in rows.filter(|_| first < end) {
+                    let row = |c: i64| ((r * i64::from(w) + c) * 4) as usize;
+                    let from = part.data().get(row(first)..row(end));
+                    if let (Some(to), Some(from)) = (merged.data_mut().get_mut(row(first)..row(end)), from) {
+                        to.copy_from_slice(from);
+                    }
+                }
+            }
+        }
+        return onto(merged, u.below, (ux, uy), (u.pix.width(), u.pix.height()));
     }
     let mut out = backdrop(u.pix, u.below, ux, uy, w, h)?;
     if let Some(m) = u.clip {
