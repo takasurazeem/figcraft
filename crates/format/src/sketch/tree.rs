@@ -415,7 +415,7 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
         more => {
             // Values repeat to fill the four corners.
             let all = std::array::from_fn(|i| more.get(i % more.len()).copied().unwrap_or(0.0));
-            node.insert("rectangleCornerRadii".into(), json!(grown_radii(l, all)));
+            node.insert("rectangleCornerRadii".into(), json!(grown_radii(node, all)));
         }
     }
     match c.get("style").and_then(Value::as_i64) {
@@ -435,17 +435,18 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
     }
 }
 
-/// The radii (from the top left, clockwise) the corners of layer `l` are drawn with where they don't all fit: they grow
+/// The radii (from the top left, clockwise) the corners of `node` are drawn with where they don't all fit: they grow
 /// together, and each stops at its own or where a side it is on is full, while the others go on. (FigCraft scales the two
 /// corners of a full side down by one factor.)
-fn grown_radii(l: &Value, radii: [f64; 4]) -> [f64; 4] {
-    let side = |k: &str| l.get("frame").and_then(|f| f.get(k)).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
-    let (Some(w), Some(h)) = (side("width"), side("height")) else { return radii };
+fn grown_radii(node: &JsonMap<String, Value>, radii: [f64; 4]) -> [f64; 4] {
+    let side = |k: &str| node.get("size").and_then(|f| f.get(k)).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+    let (Some(w), Some(h)) = (side("x"), side("y")) else { return radii };
     let sides = [w, h, w, h];
     // The corner after `i`, across side `i`.
     let next = |i: usize| (i + 1) % 4;
     let sum = |r: &[f64; 4], i: usize| r[i] + r[next(i)];
-    if (0..4).all(|i| sum(&radii, i) <= sides[i]) {
+    // Equal ones come to the same either way.
+    if radii == [radii[0]; 4] || (0..4).all(|i| sum(&radii, i) <= sides[i]) {
         return radii;
     }
     let (mut r, mut grows) = ([0.0; 4], radii.map(|v| v > 0.0));
@@ -1127,22 +1128,27 @@ fn clip(s: &str) -> String {
 /// the end, the mask and what it clips are wrapped in a group of their own, since a FigCraft mask
 /// clips everything above it.
 pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), depth: usize, root: bool) -> Vec<Value> {
-    // (ends a mask chain, is a drawn copy of the mask after it, the node)
-    let built: Vec<(bool, bool, Value)> = layers(l)
+    // (ends a mask chain, is a drawn copy of the mask after it, the node, borders of that copy over what the mask clips)
+    let built: Vec<(bool, bool, Value, Vec<Value>)> = layers(l)
         .iter()
         .enumerate()
         .flat_map(|(at, c)| {
             let breaks = breaks_chain(c);
+            let clips = layers(l).get(at + 1).is_some_and(|next| !breaks_chain(next));
             let Some(n) = layer(cx, c, world, depth + 1, root) else { return Vec::new() };
             // Sketch also draws a mask with its own style, under what it clips; a FigCraft mask
             // only clips, so a plain copy of it goes underneath, with its border copies (see
             // `bordered`), and the mask only clips by its outline. An alpha mask masks by all it
             // draws: `bordered` wraps it with its border copies (a shape group's here, a layer's
             // already in `layer`).
-            // The copy ends an earlier mask's chain as the mask itself would.
+            // The copy ends an earlier mask's chain as the mask itself would. Its borders inside the mask go over what
+            // that clips.
             // A copy of an instance holds a copy of all in it: one inside another each time doubles that.
             let copy = match drawn_mask(&n).filter(|_| afford_mask(cx, &n)) {
-                Some(Value::Object(m)) => Some(Value::Object(bordered(cx, m))),
+                Some(Value::Object(mut m)) => {
+                    let over = if clips { inside_borders(cx, &mut m) } else { Vec::new() };
+                    Some((Value::Object(bordered(cx, m)), over))
+                }
                 _ => None,
             };
             let n = match n {
@@ -1154,38 +1160,32 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
                 }
                 other => other,
             };
-            // One that clips nothing takes no second place in a stack.
-            let clips = || matches!(layers(l).get(at + 1), Some(next) if !breaks_chain(next));
             match copy {
-                Some(mut copy) if super::stack::is_stack(l) && !clips() => {
+                // One that clips nothing takes no second place in a stack.
+                Some((mut copy, _)) if super::stack::is_stack(l) && !clips => {
                     for k in ["id", "name"] {
                         copy[k] = n[k].clone();
                     }
-                    vec![(breaks, false, copy)]
+                    vec![(breaks, false, copy, Vec::new())]
                 }
-                Some(copy) => vec![(breaks, true, copy), (breaks, false, n)],
-                None => vec![(breaks, false, n)],
+                Some((copy, over)) => vec![(breaks, true, copy, over), (breaks, false, n, Vec::new())],
+                None => vec![(breaks, false, n, Vec::new())],
             }
         })
         .collect();
     let mut out = Vec::new();
     let mut i = 0;
-    while let Some((_, _, n)) = built.get(i) {
+    while let Some((_, _, n, _)) = built.get(i) {
         // An outline mask's opacity fades the mask and what it clips together, as one group (an
         // alpha mask's opacity already does, as alpha).
         let fade = (n.get("isMask").and_then(Value::as_bool) == Some(true) && n.get("maskType").and_then(Value::as_str) != Some("ALPHA"))
             .then(|| n.get("opacity").and_then(Value::as_f64))
             .flatten()
             .filter(|o| o.is_finite() && *o < 1.0);
-        // A border inside the mask lies over what it clips.
-        let over = i.checked_sub(1).and_then(|k| built.get(k)).filter(|(_, copy, _)| *copy).and_then(|(_, _, n)| border_over(n, fade.is_some()));
+        // The borders inside the mask lie over what it clips.
+        let over = i.checked_sub(1).and_then(|k| built.get(k)).map_or(&[][..], |(.., over)| over);
         let end = if n.get("isMask").and_then(Value::as_bool) == Some(true) {
-            built
-                .iter()
-                .skip(i + 1)
-                .position(|(b, _, _)| *b)
-                .map(|k| i + 1 + k)
-                .or_else(|| (fade.is_some() || over.is_some() && i + 1 < built.len()).then_some(built.len()))
+            built.iter().skip(i + 1).position(|(b, ..)| *b).map(|k| i + 1 + k).or_else(|| (fade.is_some() || !over.is_empty()).then_some(built.len()))
         } else {
             None
         };
@@ -1196,7 +1196,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
         };
         // A faded mask's drawn copy goes into the group too, at full opacity.
         let start = match (fade, i.checked_sub(1).and_then(|k| built.get(k))) {
-            (Some(_), Some((_, true, _))) => {
+            (Some(_), Some((_, true, ..))) => {
                 out.pop();
                 i - 1
             }
@@ -1206,7 +1206,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             .get(start..end)
             .unwrap_or_default()
             .iter()
-            .map(|(_, copy, n)| {
+            .map(|(_, copy, n, _)| {
                 let mut n = n.clone();
                 if *copy
                     && fade.is_some()
@@ -1217,8 +1217,12 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
                 n
             })
             .collect();
-        let (inside, outside) = if fade.is_some() { (over, None) } else { (None, over) };
-        masked.extend(inside);
+        if fade.is_some() {
+            masked.extend(over.iter().cloned().map(|mut o| {
+                o.as_object_mut().map(|m| m.remove("opacity"));
+                o
+            }));
+        }
         let mut g = JsonMap::new();
         g.insert("type".into(), json!("GROUP"));
         g.insert("name".into(), json!("Mask group"));
@@ -1233,7 +1237,9 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
         }
         g.insert("children".into(), Value::Array(masked));
         out.push(Value::Object(g));
-        out.extend(outside);
+        if fade.is_none() {
+            out.extend(over.iter().cloned());
+        }
         i = end;
     }
     out
@@ -1267,24 +1273,43 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     Some(copy)
 }
 
-/// The border of a mask's drawn copy `n` alone, when that lies inside it; at full opacity in a group that fades (`faded`).
-fn border_over(n: &Value, faded: bool) -> Option<Value> {
+/// The borders of a mask's drawn copy `node` that lie inside it, taken out of it, as stroked copies to go over what
+/// the mask clips, bottom to top (see [`border_copies`]). Within the file's budgets: past them they stay under it.
+fn inside_borders(cx: &mut Cx, node: &mut JsonMap<String, Value>) -> Vec<Value> {
+    const OWN: [&str; 4] = ["strokes", "strokeWeight", "strokeAlign", "individualStrokeWeights"];
     let shows =
-        n.get("strokes").and_then(Value::as_array).is_some_and(|l| l.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
-    if !shows || n.get("strokeAlign").and_then(Value::as_str) != Some("INSIDE") {
-        return None;
+        |v: Option<&Value>| v.and_then(Value::as_array).is_some_and(|l| l.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
+    let mut runs: Vec<Value> = match node.get(super::style::MORE_BORDERS) {
+        Some(Value::Array(more)) => more.clone(),
+        _ => Vec::new(),
+    };
+    if shows(node.get("strokes")) {
+        runs.insert(0, Value::Object(OWN.iter().filter_map(|k| Some(((*k).to_string(), node.get(*k)?.clone()))).collect()));
     }
-    let mut over = n.clone();
-    let m = over.as_object_mut()?;
-    m.insert("fills".into(), json!([]));
-    m.remove("effects");
-    m.remove("children");
-    if faded {
-        m.remove("opacity");
+    let (inside, others): (Vec<Value>, Vec<Value>) =
+        runs.into_iter().partition(|r| shows(r.get("strokes")) && r.get("strokeAlign").and_then(Value::as_str) == Some("INSIDE"));
+    if inside.is_empty() {
+        return Vec::new();
     }
-    let name = m.get("name").and_then(Value::as_str).unwrap_or("Mask").replace("(drawn)", "(border)");
-    m.insert("name".into(), json!(name));
-    Some(over)
+    let mut over = node.clone();
+    over.insert(super::style::MORE_BORDERS.into(), Value::Array(inside));
+    if !afford_copies(cx, &mut over, false, 0) {
+        return Vec::new();
+    }
+    // Shadows of a mask without a fill are cast by its borders: those stay under it too.
+    if shows(node.get("fills")) || !shows(node.get("effects")) {
+        for k in OWN.iter().copied().chain([super::style::MORE_BORDERS]) {
+            node.remove(k);
+        }
+        let mut others = others.into_iter();
+        if let Some(Value::Object(first)) = others.next() {
+            node.extend(first);
+        }
+        if others.len() > 0 {
+            node.insert(super::style::MORE_BORDERS.into(), others.collect());
+        }
+    }
+    border_copies(&mut over)
 }
 
 /// Count the copy of the instance `n` drawn under what it masks against the file's layer and work
