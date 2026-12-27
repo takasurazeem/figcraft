@@ -72,6 +72,7 @@ pub(crate) fn beside_line(path: &BezPath, by: f64, square: bool) -> Option<BezPa
         return None;
     }
     let out = |along: Vec2| Vec2::new(along.y, -along.x) * (turn * by);
+    let sides: Vec<Side> = sides.into_iter().flat_map(|s| cut_for(s, &out, by, 4)).collect();
     let moved = |s: &Side| -> Option<Side> {
         let (from, to) = (s.from + out(s.leaves), s.to + out(s.arrives));
         let (was, is) = (s.to - s.from, to - from);
@@ -120,8 +121,8 @@ pub(crate) fn beside_line(path: &BezPath, by: f64, square: bool) -> Option<BezPa
 /// The handles the system draws the curve beside `s` with, `out` from it, between its own ends `from` and
 /// `to`: straight on from them, so far that the line between the handles runs as the curve does halfway, and
 /// that halfway it is where the curve's own middle, moved out, runs on to. (Measured on the outlines the public
-/// framework makes of lines along 2,000 random curves: exact. It cuts a curve that turns unevenly in two first;
-/// a corner's never does.)
+/// framework makes of lines along 2,000 random curves: exact. It cuts a curve in two first where
+/// that would lie too far off: [`cut_for`].)
 fn beside(s: &Side, (from, to): (Pt, Pt), out: &dyn Fn(Vec2) -> Vec2) -> Option<(Pt, Pt)> {
     let (a, b) = s.handles?;
     let along = (s.to - s.from) + (b - a);
@@ -139,6 +140,36 @@ fn beside(s: &Side, (from, to): (Pt, Pt), out: &dyn Fn(Vec2) -> Vec2) -> Option<
     }
     let (first, last) = (handles / leaves, (off(to) - handles) / arrives);
     (first > 0.0 && last > 0.0).then(|| (from + s.leaves * first, to - s.arrives * last))
+}
+
+/// The furthest (in the path's units) a curve beside another may lie from where it should: past that the other is cut in
+/// two first. (Measured on rounded boxes with smooth corners: one 0.097 off isn't cut, one 0.17 off is.)
+const BESIDE: f64 = 0.1;
+
+/// `s` in pieces that [`beside`] works for, moved `out`.
+fn cut_for(s: Side, out: &dyn Fn(Vec2) -> Vec2, by: f64, left: u32) -> Vec<Side> {
+    use figcraft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveNearest};
+    let Some((a, b)) = s.handles.filter(|_| left > 0) else { return vec![s] };
+    let own = CubicBez::new(s.from, a, b, s.to);
+    let (from, to) = (s.from + out(s.leaves), s.to + out(s.arrives));
+    let off = beside(&s, (from, to), out).map_or(0.0, |(a, b)| {
+        let beside = CubicBez::new(from, a, b, to);
+        (1..8).map(|i| (own.nearest(beside.eval(f64::from(i) / 8.0), 1e-6).distance_sq.sqrt() - by.abs()).abs()).fold(0.0, f64::max)
+    });
+    if off <= BESIDE {
+        return vec![s];
+    }
+    let (first, last) = own.subdivide();
+    let along = first.p3 - first.p2;
+    if along.hypot() < 1e-9 {
+        return vec![s];
+    }
+    let middle = along / along.hypot();
+    let halves = [
+        Side { from: s.from, to: first.p3, handles: Some((first.p1, first.p2)), leaves: s.leaves, arrives: middle },
+        Side { from: first.p3, to: s.to, handles: Some((last.p1, last.p2)), leaves: middle, arrives: s.arrives },
+    ];
+    halves.into_iter().flat_map(|h| cut_for(h, out, by, left - 1)).collect()
 }
 
 /// A straight or curved piece of a shape's outline, and the (unit) directions it leaves and arrives in.

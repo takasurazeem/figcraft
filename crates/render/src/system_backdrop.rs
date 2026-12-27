@@ -31,6 +31,8 @@ pub(crate) fn shrinks(sigma: f64) -> Option<u8> {
 pub struct Export<'a> {
     pub ids: &'a [NodeId],
     pub view: &'a View,
+    /// Where the first layer exported starts on that image.
+    pub corner: (i64, i64),
 }
 
 /// A layer that ends a render: nothing from it on is drawn.
@@ -38,6 +40,8 @@ pub struct Until {
     layer: NodeId,
     /// What it takes in, on the page.
     within: Rect,
+    /// The group that casts a shadow which the layer is in.
+    shadowed: Option<NodeId>,
     reached: Cell<bool>,
 }
 
@@ -51,13 +55,15 @@ impl Until {
     }
 
     /// Whether layer `n`, one without others in it, lies outside of what is taken in, if only right beside it: it isn't
-    /// drawn then, though one of the larger pixels reaches over it. One with a blur or glass of its own is.
+    /// drawn then, though one of the larger pixels reaches over it, but for one in the same group that casts a shadow.
     pub(crate) fn leaves_out(&self, doc: &Document, n: &figcraft_doc::Node) -> bool {
         let apart = |b: Rect| {
             let shared = b.intersect(self.within);
             shared.width() < 0.01 || shared.height() < 0.01
         };
-        n.children.is_empty() && !n.is_mask && !crate::backdrop::has_effects(n) && crate::draw::paint_bounds(doc, n.id).is_some_and(apart)
+        let up = |i: &NodeId| doc.node(*i)?.parent;
+        let together = || self.shadowed.is_some_and(|g| std::iter::successors(Some(n.id), up).take(10_000).any(|i| i == g));
+        n.children.is_empty() && !n.is_mask && crate::draw::paint_bounds(doc, n.id).is_some_and(apart) && !together()
     }
 
     /// Goes on from before a layer that is drawn again, when it had `ended` or not.
@@ -87,44 +93,79 @@ pub(crate) struct Room {
     pub all: Rect,
     /// The same without those that have the same box: the frame made for it.
     pub far: Rect,
+    /// Whether the layer is turned over, sideways and up and down.
+    pub turned: (bool, bool),
 }
 
 impl Room {
     pub fn moved(self, by: figcraft_geom::kurbo::Vec2) -> Self {
-        Self { whole: self.whole + by, all: self.all + by, far: self.far + by }
+        Self { whole: self.whole + by, all: self.all + by, far: self.far + by, ..self }
     }
 }
 
-/// What lies under layer `id`, whose box is in `room`,
-/// drawn with pixels `by` times as large, which count from the box's corner. `None` where the render can't draw it again.
+/// The larger pixels of a box along one way.
+struct Along {
+    /// Where the first one starts on the image.
+    start: f64,
+    side: u32,
+    /// The ones that count as they are, from the first to past the last: the others are as the nearest of them.
+    whole: (f64, f64),
+    /// What the first and the last take in of the one past them.
+    past: (f32, f32),
+}
+
+impl Along {
+    /// Of the box that goes on from `whole.0` to `whole.1`, of which its clips and the image leave `all`, and `far` without those
+    /// that have the same box, `by` pixels wide each. They count from its start, for a layer that is `turned` over from its end.
+    fn new(whole: (f64, f64), all: (f64, f64), far: (f64, f64), by: u8, turned: bool) -> Self {
+        if turned {
+            let back = |(a, b): (f64, f64)| (-b, -a);
+            let there = Self::new(back(whole), back(all), back(far), by, false);
+            let n = f64::from(there.side);
+            return Self {
+                start: -(there.start + n * f64::from(by)),
+                side: there.side,
+                whole: (n - there.whole.1, n - there.whole.0),
+                past: (there.past.1, there.past.0),
+            };
+        }
+        let larger = f64::from(by);
+        let seen = (whole.0.max(all.0), whole.1.min(all.1));
+        // Whether something lies beside the box at its end, not a clip's end or the image's; and whether the box itself
+        // ends there: at a quarter of the size, where no other end than that of the frame made for it does too.
+        let beside = all.1 > whole.1 + 0.01;
+        let ends = far.1 > whole.1 + 0.01 || by < 4 && seen.1 >= whole.1 - 1e-6;
+        let start = whole.0 + larger * ((seen.0 - whole.0) / larger + 0.005).floor();
+        let side = ((seen.1 - start) / larger - 0.005).ceil().clamp(1.0, 16_384.0) as u32;
+        // A larger pixel that a clip shows only a part of is as the last whole one; the box's last one counts as it is.
+        let end = (seen.1 - start) / larger;
+        let last = if ends { (end - 0.01).ceil() } else { (end + 0.01).floor() };
+        Self { start, side, whole: (((seen.0 - start) / larger - 0.01).ceil(), last), past: (0.0, past_the_end(seen.1 - start, by, beside)) }
+    }
+}
+
+/// What lies under layer `id`, whose box is in `room`, drawn with pixels `by` times as large, which count from the box's
+/// corner. `None` where the render can't draw it again.
 pub(crate) fn beneath(ctx: &Ctx, id: NodeId, room: Room, by: u8) -> Option<Smaller> {
-    let whole = room.whole;
-    let (larger, seen, corner) = (f64::from(by), whole.intersect(room.all), whole.origin());
-    // Whether something lies beside the box at the right and at the bottom, not a clip's end or the image's; and whether
-    // the box itself ends there: at a quarter of the size, where no other end than that of the frame made for it does too.
-    let past_box = |r: Rect| (r.x1 > whole.x1 + 0.01, r.y1 > whole.y1 + 0.01);
-    let (beside, own) = (past_box(room.all), past_box(room.far));
-    let ends = (own.0 || by < 4 && seen.x1 >= whole.x1 - 1e-6, own.1 || by < 4 && seen.y1 >= whole.y1 - 1e-6);
+    let Room { whole, all, far, turned } = room;
+    let (larger, seen) = (f64::from(by), whole.intersect(all));
     let export = ctx.export.filter(|_| ctx.until.is_none() && ctx.system_edges)?;
-    if !(corner.x.is_finite() && corner.y.is_finite() && seen.width() >= larger && seen.height() >= larger) {
+    if !(whole.x0.is_finite() && whole.y0.is_finite() && seen.width() >= larger && seen.height() >= larger) {
         return None;
     }
-    let from = |corner: f64, seen: f64| corner + larger * ((seen - corner) / larger + 0.005).floor();
-    let start = (from(corner.x, seen.x0), from(corner.y, seen.y0));
-    let side = |from: f64, to: f64| ((to - from) / larger - 0.005).ceil().clamp(1.0, 16_384.0) as u32;
+    let x = Along::new((whole.x0, whole.x1), (all.x0, all.x1), (far.x0, far.x1), by, turned.0);
+    let y = Along::new((whole.y0, whole.y1), (all.y0, all.y1), (far.y0, far.y1), by, turned.1);
+    let (w, h) = (x.side, y.side);
     let s = export.view.scale;
-    let (w, h) = (side(start.0, seen.x1), side(start.1, seen.y1));
-    // The blurs under it take in what lies round it, as far as the image goes.
-    let round = reach_beneath(ctx.doc, id, s / larger);
-    let before = |start: f64| f64::from(round).min((start / larger).floor().max(0.0));
-    let (left, top) = (before(start.0), before(start.1));
-    let after = |start: f64, side: u32, image: u32| f64::from(round).min(((f64::from(image) - start) / larger - f64::from(side)).floor().max(0.0));
-    // What the last larger pixel at each end takes of the one past it, which is drawn for that.
-    let past = (past_the_end(seen.x1 - start.0, by, beside.0), past_the_end(seen.y1 - start.1, by, beside.1));
+    // The blurs under it take in what lies round it, as far as the image goes. What the pixels at its ends take in of the
+    // ones past them is drawn for that.
+    let round = f64::from(reach_beneath(ctx.doc, id, s / larger));
     let one = |share: f32| if share > 0.0 { 1.0 } else { 0.0 };
-    let (right, bottom) = (after(start.0, w, export.view.width).max(one(past.0)), after(start.1, h, export.view.height).max(one(past.1)));
+    let before = |a: &Along| round.min((a.start / larger).floor().max(0.0)).max(one(a.past.0));
+    let after = |a: &Along, image: u32| round.min(((f64::from(image) - a.start) / larger - f64::from(a.side)).floor().max(0.0)).max(one(a.past.1));
+    let ((left, top), (right, bottom)) = ((before(&x), before(&y)), (after(&x, export.view.width), after(&y, export.view.height)));
     let view = View {
-        origin: (export.view.origin.0 + (start.0 - larger * left) / s, export.view.origin.1 + (start.1 - larger * top) / s),
+        origin: (export.view.origin.0 + (x.start - larger * left) / s, export.view.origin.1 + (y.start - larger * top) / s),
         scale: s / larger,
         width: w + (left + right) as u32,
         height: h + (top + bottom) as u32,
@@ -132,7 +173,7 @@ pub(crate) fn beneath(ctx: &Ctx, id: NodeId, room: Room, by: u8) -> Option<Small
     let mut pix = Pixmap::new(view.width, view.height)?;
     let on_page = |x: f64, y: f64| (export.view.origin.0 + x / s, export.view.origin.1 + y / s);
     let within = Rect::from_points(on_page(seen.x0, seen.y0), on_page(seen.x1, seen.y1));
-    let until = Until { layer: id, within, reached: Cell::new(false) };
+    let until = Until { layer: id, within, shadowed: shadowed_group(ctx.doc, id), reached: Cell::new(false) };
     let bounds = crate::draw::Bounds::default();
     let half = Ctx { scale: view.scale, under: None, cut: None, fade: None, until: Some(&until), bounds: &bounds, ..*ctx };
     crate::draw::at_layer_depth(0, || {
@@ -143,47 +184,50 @@ pub(crate) fn beneath(ctx: &Ctx, id: NodeId, room: Room, by: u8) -> Option<Small
     if !until.reached() {
         return None;
     }
-    take_in(&mut pix, (left as usize + w as usize, top as usize + h as usize), past);
+    let (first, end) = ((left as usize, top as usize), (left as usize + w as usize, top as usize + h as usize));
+    take_in(&mut pix, (first.0, end.0.wrapping_sub(1)), x.past, true);
+    take_in(&mut pix, (first.1, end.1.wrapping_sub(1)), y.past, false);
     if pix.width() != w || pix.height() != h {
         pix = pix.clone_rect(tiny_skia::IntRect::from_xywh(left as i32, top as i32, w, h)?)?;
     }
-    // A larger pixel that a clip shows only a part of is as the last whole one; the box's last one counts as it is.
-    let last = |v: f64, own: bool| if own { (v - 0.01).ceil() } else { (v + 0.01).floor() };
-    let whole = |v: f64, start: f64| (v - start) / larger;
-    let inside = Rect::new(
-        (whole(seen.x0, start.0) - 0.01).ceil(),
-        (whole(seen.y0, start.1) - 0.01).ceil(),
-        last(whole(seen.x1, start.0), ends.0),
-        last(whole(seen.y1, start.1), ends.1),
-    );
-    crate::backdrop::extend_from(&mut pix, inside);
-    Some(Smaller { pix, by, at: (start.0.round() as i64, start.1.round() as i64) })
+    crate::backdrop::extend_from(&mut pix, Rect::new(x.whole.0, y.whole.0, x.whole.1, y.whole.1));
+    Some(Smaller { pix, by, at: (x.start.round() as i64, y.start.round() as i64) })
+}
+
+/// The nearest group or frame round layer `id` that casts a shadow.
+fn shadowed_group(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let casts = |n: &figcraft_doc::Node| n.effects.iter().any(|e| e.visible && matches!(e.kind, figcraft_doc::EffectKind::DropShadow(_)));
+    let up = |i: &NodeId| doc.node(*i)?.parent;
+    std::iter::successors(up(&id), up).take(10_000).find(|i| doc.node(*i).is_some_and(casts))
 }
 
 /// How much the last of the larger pixels (`by` across) that a box `long` pixels long takes in shows of what lies past it,
-/// beside the part of it that does, where something is `beside` the box, not a clip's end or the image's. Measured at a quarter of the size: half of the next one for a
-/// pixel or less that is left over, a quarter for two; nothing at half the size.
+/// beside the part of it that does, where something is `beside` the box, not a clip's end or the image's. Measured at a
+/// quarter of the size: half of the next one for a pixel or less that is left over, a quarter for two; nothing at half
+/// the size.
 fn past_the_end(long: f64, by: u8, beside: bool) -> f32 {
     let over = long.rem_euclid(f64::from(by));
     if by < 4 || !beside || over < 0.01 || over > f64::from(by) - 0.01 { 0.0 } else { ((3.0 - over) / 4.0).clamp(0.0, 0.5) as f32 }
 }
 
-/// Mixes the column before `end.0` with the one after it, and the row before `end.1`, by the `shares`.
-fn take_in(p: &mut Pixmap, end: (usize, usize), shares: (f32, f32)) {
+/// Mixes the column (for `columns`; else the row) `ends.0` with the one before it and `ends.1` with the one after it, by
+/// the `shares`.
+fn take_in(p: &mut Pixmap, ends: (usize, usize), shares: (f32, f32), columns: bool) {
     let (w, h) = (p.width() as usize, p.height() as usize);
+    let (long, across) = if columns { (w, h) } else { (h, w) };
     let px = p.data_mut().as_chunks_mut::<4>().0;
-    let mut mix = |to: usize, from: usize, share: f32| {
-        if let (Some(a), Some(b)) = (px.get(to).copied(), px.get(from).copied())
-            && let Some(v) = px.get_mut(to)
-        {
-            *v = std::array::from_fn(|i| (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * share).round() as u8);
+    let at = |along: usize, i: usize| if columns { i * w + along } else { along * w + i };
+    for (to, from, share) in [(ends.0, ends.0.wrapping_sub(1), shares.0), (ends.1, ends.1.wrapping_add(1), shares.1)] {
+        if share <= 0.0 || to >= long || from >= long {
+            continue;
         }
-    };
-    if shares.0 > 0.0 && (1..w).contains(&end.0) {
-        (0..h).for_each(|y| mix(y * w + end.0 - 1, y * w + end.0, shares.0));
-    }
-    if shares.1 > 0.0 && (1..h).contains(&end.1) {
-        (0..w).for_each(|x| mix((end.1 - 1) * w + x, end.1 * w + x, shares.1));
+        for i in 0..across {
+            if let (Some(a), Some(b)) = (px.get(at(to, i)).copied(), px.get(at(from, i)).copied())
+                && let Some(v) = px.get_mut(at(to, i))
+            {
+                *v = std::array::from_fn(|c| (f32::from(a[c]) + (f32::from(b[c]) - f32::from(a[c])) * share).round() as u8);
+            }
+        }
     }
 }
 

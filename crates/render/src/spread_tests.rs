@@ -305,3 +305,21 @@ fn a_line_round_an_eased_corner_has_the_systems_edge() {
     let system = [51.30039, 0.5, 53.61168, 0.68884, 56.12887, 1.97141];
     assert!(first.iter().zip(system).all(|(a, b)| (a - b).abs() < 1e-5), "{first:?}");
 }
+
+/// A smooth corner moved out as far as a wide spread keeps its distance: a curve that would be more than a tenth off is cut in
+/// two first, and one that wouldn't isn't.
+#[test]
+fn a_smooth_corner_moved_far_out_is_cut_in_two() {
+    use figcraft_geom::kurbo::{ParamCurveNearest, PathEl};
+    let own = figcraft_geom::rounded_rect_by_side(60.0, 36.0, [18.0; 4], 0.6);
+    let curves = |by: f64| {
+        let path = crate::system_curves::beside_line(&own, by, true).unwrap();
+        (path.elements().iter().filter(|e| matches!(e, PathEl::CurveTo(..))).count(), path)
+    };
+    let (few, _) = curves(4.0);
+    let (more, far) = curves(40.0);
+    assert!(more > few, "{more}, {few}");
+    let off = |p| own.segments().map(|s| s.nearest(p, 1e-6).distance_sq).fold(f64::MAX, f64::min).sqrt() - 40.0;
+    let worst = far.segments().flat_map(|s| [0.25, 0.5, 0.75].map(|t| figcraft_geom::kurbo::ParamCurve::eval(&s, t))).map(|p| off(p).abs());
+    assert!(worst.fold(0.0, f64::max) < 0.11);
+}

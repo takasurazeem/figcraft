@@ -666,10 +666,18 @@ fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>
         _ => None,
     };
     let under = beneath.as_ref().map(|(back, m, ..)| backdrop::Under::new(back, (*m, *m), None));
+    // Where the first layer lies in a view.
+    let corner = |v: &View| {
+        let b =
+            ids.first().and_then(|i| Some(figcraft_geom::transform_rect_bbox(v.transform() * doc.world_transform(*i), doc.node(*i)?.local_rect())));
+        b.filter(|b| b.is_finite()).map_or((0, 0), |b| ((b.x0 + 1e-3).floor() as i64, (b.y0 + 1e-3).floor() as i64))
+    };
     let export = match (&beneath, over) {
         // Drawn elsewhere than it lies, it can't be drawn again with what is under it.
-        (Some((_, _, around, layers)), Some((_, by))) => (by == (0.0, 0.0)).then_some(system_backdrop::Export { ids: layers, view: around }),
-        _ => Some(system_backdrop::Export { ids, view: &view }),
+        (Some((_, _, around, layers)), Some((_, by))) => {
+            (by == (0.0, 0.0)).then_some(system_backdrop::Export { ids: layers, view: around, corner: corner(around) })
+        }
+        _ => Some(system_backdrop::Export { ids, view: &view, corner: corner(&view) }),
     };
     nodes_into(doc, ids, &view, &mut pix, live, (under.as_ref(), export.as_ref()), (false, false));
     Some(pix)

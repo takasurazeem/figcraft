@@ -751,6 +751,12 @@ fn shape_text(text: &TextData) -> ShapedText {
                 } else {
                     style
                 };
+                // The letter spacing of a system text holds its own font's tracking, which letters of a font without any don't take.
+                let spacing = if text.system_text && !face.is_tracked() && !emoji.iter().any(|f| f.id == face.id) {
+                    spacing - primary.tracking(size)
+                } else {
+                    spacing
+                };
                 let seg = Segment { start: seg_start, end: seg_end, style, size, spacing, st_idx, level, exact: text.system_text };
                 shape_segment(&chars, &seg, &face, &features, &soft_hyphens, &mut items);
             }

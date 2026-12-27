@@ -500,3 +500,12 @@ fn deep_images_are_converted_before_they_are_rounded() {
         assert!(near(*px, want, 1.5), "{px:?} vs {want:?}");
     }
 }
+
+/// The names macOS knows a picture's colours by: only for those that are what the name says.
+#[test]
+fn the_system_knows_display_p3_by_name() {
+    let of = |icc: Vec<u8>| Source::from_decoded(&png(&RgbaImage::new(1, 1), None), Some(&icc)).system_name();
+    assert_eq!(of(moxcms::ColorProfile::new_display_p3().encode().unwrap()), Some("kCGColorSpaceDisplayP3"));
+    assert_eq!(of(icc(b"RGB ", "Display P3", ADOBE_D50, &Trc::Gamma(ADOBE_GAMMA))), None);
+    assert_eq!(of(adobe()), None);
+}

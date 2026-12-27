@@ -169,3 +169,33 @@ fn the_widest_blurs_work_at_a_quarter() {
 fn a_layer_beside_a_wide_blur_is_not_in_it() {
     assert_eq!([at_the_end(33.0, 20.0, true), at_the_end(33.0, 100.0, true)], [255; 2]);
 }
+
+/// The grey a wide blur in a group leaves in the middle of a box 13 pixels wide with a black one right before or `after` it, on
+/// white. `turned`: its layer is turned over sideways; `shadow`: the group casts one, which nothing shows of.
+fn beside_in_a_group(after: bool, turned: bool, shadow: bool) -> u8 {
+    let (mut d, page) = document();
+    let board = d.create(page, NodeKind::Frame, "Board", 0.0, 0.0, 80.0, 40.0).unwrap();
+    d.get_mut(board).unwrap().fills = grey(255);
+    let group = d.create(board, NodeKind::Group, "Group", 0.0, 0.0, 80.0, 40.0).unwrap();
+    if shadow {
+        let clear = Shadow { color: Color::new(0.0, 0.0, 0.0, 0.0), offset: (0.0, 0.0), radius: 0.0, spread: 0.0, ..Shadow::default() };
+        d.get_mut(group).unwrap().effects = vec![Effect { kind: EffectKind::DropShadow(clear), visible: true }];
+    }
+    boxed(&mut d, group, (if after { 43.0 } else { 10.0 }, 0.0, 20.0, 40.0), 0);
+    let id = blurred(&mut d, group, (30.0, 0.0, 13.0, 40.0), 20.0);
+    if turned {
+        d.get_mut(id).unwrap().transform = figcraft_geom::Affine::new([-1.0, 0.0, 0.0, 1.0, 43.0, 0.0]);
+    }
+    crate::render_node(&d, board, 1.0).unwrap().pixel(36, 20).unwrap().red()
+}
+
+/// The larger pixels of a box count from its corner, for a layer that is turned over from the other: an odd one out reaches past
+/// the far end. What lies there is taken in only in a group that casts a shadow.
+#[test]
+fn an_odd_box_reaches_past_its_far_end() {
+    for (after, turned, taken) in [(true, false, true), (true, true, false), (false, false, false), (false, true, true)] {
+        let got = beside_in_a_group(after, turned, true);
+        assert_eq!(got < 240, taken, "after {after}, turned {turned}: {got}");
+        assert!(beside_in_a_group(after, turned, false) >= 254);
+    }
+}

@@ -78,7 +78,7 @@ pub struct Ctx<'a, 'd> {
 impl Ctx<'_, '_> {
     /// How shadows are drawn on a pixmap that lies at `on`.
     fn shadows_on(&self, on: Image) -> shadow::System {
-        shadow::System::on(self.system_drawing, on).halved(self.until.is_some())
+        shadow::System::on(self.system_drawing, on).halved(self.until.is_some()).starting_at(self.export.map_or((0, 0), |e| e.corner))
     }
 
     /// Runs `draw`, what a layer draws. Where it draws that `again` after, a render that ended in it ends there once more.
@@ -1320,6 +1320,48 @@ fn draw_faded(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     true
 }
 
+/// Draw `n` where it is a group that casts a shadow which the system's graphics finish on its own, what it holds as one plain
+/// layer over the shadow, before they lay it down as one: what blends in it reaches no further than what it holds. It is so
+/// where nothing in it blurs what is under it, or where that is nowhere opaque. False, with nothing drawn, for any other.
+#[inline(never)]
+fn draw_apart(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) -> bool {
+    if !(ctx.system_edges && n.visible && n.blend == BlendMode::PassThrough)
+        || ctx.outline_mode
+        || ctx.outlined.contains(&n.id)
+        || !n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::DropShadow(_)))
+        || !shadow::holds_only(n)
+    {
+        return false;
+    }
+    let xf = parent_xf * n.transform;
+    let local = bounds_within(ctx.doc, n, to_page(ctx, xf), 0, None, Some(ctx.bounds)).0;
+    let room = crate::fx::SMALL_SHADOW_TAIL + 1.0;
+    let Some(area) = int_rect(device_rect(xf, local).inflate(room, room), (pix.width(), pix.height())) else { return false };
+    let (at, w, h) = ((area.x(), area.y()), area.width(), area.height());
+    // From the pixmap to the page and back: where each layer in it lies.
+    let own = ctx.doc.world_transform(n.id);
+    let placed = if own.determinant().abs() > 1e-12 { xf * own.inverse() } else { return false };
+    let on_a_fill = |c: &Node| {
+        let b = device_rect(placed * ctx.doc.world_transform(c.id), c.local_rect());
+        let Some(r) = int_rect(b, (pix.width(), pix.height())) else { return false };
+        backdrop::backdrop(pix, ctx.under, r.x(), r.y(), r.width(), r.height()).is_none_or(|b| b.pixels().iter().any(|p| p.alpha() == 255))
+    };
+    if ctx.doc.subtree(n.id).iter().skip(1).filter_map(|c| ctx.doc.node(*c)).any(|c| c.visible && backdrop::has_effects(c) && on_a_fill(c)) {
+        return false;
+    }
+    let Some(_held) = crate::layer_budget::Held::take(w, h, 1) else { return false };
+    let Some(mut alone) = Pixmap::new(w, h) else { return false };
+    {
+        let under = Under { system_drawing: true, ..Under::new(pix, at, ctx.under) };
+        let back = Affine::translate((-f64::from(at.0), -f64::from(at.1)));
+        let mut own = Box::new(n.clone());
+        own.blend = BlendMode::Normal;
+        draw_layer(&Ctx { under: Some(&under), cut: None, ..*ctx }, &mut alone, &own, back * parent_xf, depth);
+    }
+    ctx.lay(pix, at, &alone, 1.0, BlendMode::Normal);
+    true
+}
+
 /// [`draw_node`] for a node already looked up.
 fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) {
     let toned = toned(ctx, n);
@@ -1332,6 +1374,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         || ctx.until.is_some_and(|u| u.ends(id) || u.leaves_out(ctx.doc, n))
         || ctx.skip.contains(&id)
         || draw_faded(ctx, pix, n, parent_xf, depth)
+        || draw_apart(ctx, pix, n, parent_xf, depth)
     {
         return;
     }
@@ -1635,6 +1678,7 @@ fn draw_pixel_shadows(
 ) {
     let mut caster = shadow::Caster::new(ctx.doc, n, from, lxf, ctx.scale, letters);
     caster.on = Some(own);
+    caster.corner = ctx.export.map_or((0, 0), |e| e.corner);
     caster.half = ctx.until.is_some();
     let (w, h) = (from.width(), from.height());
     let held = if blended { crate::layer_budget::Held::take(w, h, 1) } else { None };
@@ -1917,7 +1961,9 @@ fn backdrop_layer(
         let clips = || clips_round(ctx.doc, n, lxf).filter(|_| !glass);
         let own = |c: &Rect| [c.x0 - whole.x0, c.y0 - whole.y0, c.x1 - whole.x1, c.y1 - whole.y1].iter().all(|d| d.abs() < 0.01);
         let within = |far: bool| clips().filter(|c| !far || !own(c)).fold(canvas(), |room, c| room.intersect(c));
-        crate::system_backdrop::Room { whole, all: within(false), far: within(true) }
+        let [a, b, c, d, ..] = lxf.as_coeffs();
+        let turned = if a.abs() + d.abs() >= b.abs() + c.abs() { (a < 0.0, d < 0.0) } else { (c < 0.0, b < 0.0) };
+        crate::system_backdrop::Room { whole, all: within(false), far: within(true), turned }
     });
     let seen = room.map(|room| whole.intersect(room.all));
     let smaller = room.zip(backdrop::blurs_smaller(n, ctx.scale)).and_then(|(room, by)| {

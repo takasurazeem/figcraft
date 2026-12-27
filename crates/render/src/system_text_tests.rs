@@ -407,3 +407,29 @@ fn letters_past_their_box_are_cut() {
     assert_eq!(rows(30.0, true, None).0, Some(20));
     assert_eq!(rows(6.0, true, None), (None, None));
 }
+
+/// Letters fitted to whole pixels cast a soft shadow as if they weren't.
+#[test]
+fn fitted_letters_cast_the_shadow_of_the_designed() {
+    use figcraft_doc::{Effect, EffectKind, Shadow};
+    // How much ink there is on the letters' rows and on the shadow's, 40 below.
+    let ink = |system: bool| {
+        let pix = letter(11.0, 20.0, |n, t| {
+            t.characters = "oxen".into();
+            t.system_text = system;
+            let s = Shadow { color: Color::BLACK, offset: (0.0, 40.0), radius: 10.0, spread: 0.0, from_outline: true, ..Shadow::default() };
+            n.effects = vec![Effect { kind: EffectKind::DropShadow(s), visible: true }];
+        });
+        let page = f64::from(pix.pixel(0, 0).unwrap().red());
+        let sum = |rows: std::ops::Range<u32>| {
+            rows.flat_map(|y| (0..100).map(move |x| (x, y))).map(|(x, y)| page - f64::from(pix.pixel(x, y).unwrap().red())).sum::<f64>()
+        };
+        [sum(10..40), sum(40..100)]
+    };
+    let ([letters, shadow], [fitted, cast]) = (ink(false), ink(true));
+    // No font, or none it fits.
+    if letters < 100.0 || (fitted / letters - 1.0).abs() < 0.02 {
+        return;
+    }
+    assert!((cast / shadow - 1.0).abs() < 0.015, "{letters}, {fitted}: {shadow}, {cast}");
+}

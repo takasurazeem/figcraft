@@ -92,6 +92,20 @@ impl Source {
         Some(out)
     }
 
+    /// The name macOS has for this colour space, for those it converts itself ([`crate::system_picture::in_srgb`]).
+    pub(crate) fn system_name(&self) -> Option<&'static str> {
+        let own = self.profile.as_ref().filter(|_| self.is_rgb())?;
+        let like = |p: &moxcms::ColorProfile| {
+            let (a, b) = (own.rgb_to_xyz_matrix(), p.rgb_to_xyz_matrix());
+            a.v.iter().flatten().zip(b.v.iter().flatten()).all(|(a, b)| (a - b).abs() < 2e-3)
+        };
+        match self.name.as_deref()? {
+            "Display P3" => like(&moxcms::ColorProfile::new_display_p3()).then_some("kCGColorSpaceDisplayP3"),
+            "Generic RGB Profile" => Some("kCGColorSpaceGenericRGB"),
+            _ => None,
+        }
+    }
+
     /// Whether [`Self::convert_u16`] converts from this colour space.
     pub(crate) fn is_rgb(&self) -> bool {
         self.profile.as_ref().is_some_and(|p| p.color_space == DataColorSpace::Rgb)

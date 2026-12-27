@@ -249,6 +249,10 @@ pub fn soften_start(cover: &mut [u8], (width, stride): (usize, usize), (shape, x
 /// Put the blurred `back` in the place of the pixels of `dst` at `at`, `opacity` of it, through the
 /// layer's `shape` (`xf`: local → the pixels of `back`); `apart`, where `dst` is a layer of its own ([`is_apart`]).
 pub fn put_through(dst: &mut Pixmap, at: (i32, i32), back: &Pixmap, (shape, xf): (&Outline, Affine), opacity: f32, apart: bool) {
+    // With nothing to blur, what is there stays.
+    if back.data().iter().all(|v| *v == 0) {
+        return;
+    }
     let Some(cover) = spread_alpha(std::slice::from_ref(shape), 0.0, xf, back.width(), back.height(), true) else { return };
     let Some(size) = tiny_skia::IntSize::from_wh(cover.width(), cover.height()) else { return };
     let part = |c: &[u8; 4]| (f32::from(c[3]) * opacity).round() as u8;

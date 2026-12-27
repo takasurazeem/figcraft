@@ -207,7 +207,10 @@ fn decode_in(bytes: &[u8], target: ColorProfile) -> Option<(Pixmap, bool)> {
 /// from their header, before any pixels are decoded), scaled down to at most `max_side` wide and
 /// tall.
 pub(crate) fn decode_within(bytes: &[u8], target: ColorProfile, max_side: u32, max_bytes: u64) -> Option<(Pixmap, bool)> {
-    let raw = decode_straight(bytes, target, max_side, max_bytes)?;
+    let mut raw = decode_straight(bytes, target, max_side, max_bytes)?;
+    if let Some(p) = raw.drawn.take() {
+        return Some((p, raw.srgb));
+    }
     Some((premultiplied_rgba(raw.w, raw.h, &raw.rgba)?, raw.srgb))
 }
 
@@ -218,16 +221,35 @@ struct StraightImage {
     h: u32,
     rgba: Vec<u8>,
     srgb: bool,
+    /// Its colours as the system converts them, which is after alpha: where some of it lets light through.
+    drawn: Option<Pixmap>,
 }
 
 impl PixelBytes for StraightImage {
     fn pixel_bytes(&self) -> usize {
-        self.rgba.len()
+        self.rgba.len() + self.drawn.as_ref().map_or(0, |p| p.data().len())
     }
 }
 
 impl StraightImage {
+    /// `rgba`, converted from `source`, for the picture whose own `samples` these are: with the system's own conversion
+    /// where it draws.
+    fn from_source(source: &crate::image_profile::Source, target: ColorProfile, (w, h): (u32, u32), samples: &[u8], rgba: Vec<u8>) -> Self {
+        let name = source.system_name().filter(|_| target == ColorProfile::Srgb);
+        let mut raw = Self { w, h, rgba, srgb: false, drawn: name.and_then(|name| crate::system_picture::in_srgb(name, (w, h), samples)) };
+        // Opaque, they are the same before and after alpha.
+        if raw.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
+            && let Some(p) = raw.drawn.take()
+        {
+            raw.rgba = p.take();
+        }
+        raw
+    }
+
     fn paint(&self, f: &ImageFilters, profile: ColorProfile) -> Option<Pixmap> {
+        if let Some(p) = self.drawn.as_ref().filter(|_| f.is_identity() && profile == ColorProfile::Srgb) {
+            return Some(p.clone());
+        }
         let design = !f.is_identity() && !f.model.is_native();
         if self.srgb
             && f.is_identity()
@@ -265,7 +287,13 @@ fn decode_straight(bytes: &[u8], target: ColorProfile, max_side: u32, max_bytes:
             return None;
         }
         let (w, h) = thumbnail_size(p.width, p.height, max_side)?;
-        return Some(StraightImage { w, h, rgba: thumbnail_u8((p.width, p.height), (w, h), false, Arc::unwrap_or_clone(p.rgba))?, srgb: true });
+        return Some(StraightImage {
+            w,
+            h,
+            rgba: thumbnail_u8((p.width, p.height), (w, h), false, Arc::unwrap_or_clone(p.rgba))?,
+            srgb: true,
+            drawn: None,
+        });
     }
     let opts = craft_image_codecs::DecodeOptions {
         limits: craft_image_codecs::Limits::new(u32::MAX, u32::MAX, u64::MAX, max_bytes),
@@ -279,8 +307,9 @@ fn decode_straight(bytes: &[u8], target: ColorProfile, max_side: u32, max_bytes:
     let (w, h) = thumbnail_size(original.0, original.1, max_side)?;
     if img.sample_type() == SampleType::U16 && source.is_rgb() && matches!(img.layout(), ChannelLayout::Rgb | ChannelLayout::Rgba) {
         let deep = if original == (w, h) { img } else { thumbnail_u16(&img, w, h)? };
-        let rgba = source.convert_u16(&deep.convert(ChannelLayout::Rgba, SampleType::U16).into_data(), target)?;
-        return Some(StraightImage { w, h, rgba, srgb: false });
+        let samples = deep.convert(ChannelLayout::Rgba, SampleType::U16).into_data();
+        let rgba = source.convert_u16(&samples, target)?;
+        return Some(StraightImage::from_source(&source, target, (w, h), &samples, rgba));
     }
     let pixels =
         if original != (w, h) && matches!(img.layout(), ChannelLayout::Gray | ChannelLayout::GrayA | ChannelLayout::Rgb | ChannelLayout::Rgba) {
@@ -308,10 +337,14 @@ fn decode_straight(bytes: &[u8], target: ColorProfile, max_side: u32, max_bytes:
             thumbnail_u8(original, (w, h), is_gray, converted.into_owned().into_data())?
         };
     let converted = source.convert_u8(w, h, is_gray, &pixels, target);
+    let converted = match converted {
+        Some(rgba) if !is_gray => return Some(StraightImage::from_source(&source, target, (w, h), &pixels, rgba)),
+        other => other,
+    };
     let srgb = converted.is_none();
     // A managed greyscale decode needs conversion to four-channel RGBA before it can be used.
     let rgba = if is_gray { converted? } else { converted.unwrap_or(pixels) };
-    Some(StraightImage { w, h, rgba, srgb })
+    Some(StraightImage { w, h, rgba, srgb, drawn: None })
 }
 
 /// Dimensions of a nonempty, aspect-fit thumbnail within the requested side limit.

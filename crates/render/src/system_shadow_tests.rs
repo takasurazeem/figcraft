@@ -388,3 +388,91 @@ fn a_groups_shadow_shows_through_it() {
     // A shadow of 0.4 under white of 0.4.
     assert!((got - 0.24).abs() < 0.01, "{got}");
 }
+
+/// The red, green and blue in the middle of a light that adds up over blue, in a frame that casts a shadow and has `fills`.
+fn light_in_a_shadowed_frame(shadow: bool, fills: Vec<Paint>) -> [u8; 3] {
+    let mut d = Document::new("apart");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let board = d.create(page, NodeKind::Frame, "Board", 0.0, 0.0, 40.0, 40.0).unwrap();
+    d.get_mut(board).unwrap().fills = vec![Paint::solid(Color::new(0.0, 0.0, 0.8, 1.0))];
+    let group = d.create(board, NodeKind::Frame, "Group", 10.0, 10.0, 20.0, 20.0).unwrap();
+    let n = d.get_mut(group).unwrap();
+    // It falls beside the light.
+    let s = Shadow { color: Color::BLACK, offset: (0.0, 25.0), radius: 0.0, spread: 0.0, ..Shadow::default() };
+    (n.fills, n.clip) = (fills, false);
+    n.effects = vec![Effect { kind: EffectKind::DropShadow(s), visible: shadow }];
+    let id = d.create(group, NodeKind::Rectangle, "Light", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(id).unwrap().fills =
+        vec![Paint { opacity: 0.5, blend: figcraft_color::BlendMode::PlusLighter, ..Paint::solid(Color::new(0.0, 0.0, 1.0, 1.0)) }];
+    let p = crate::render_node(&d, board, 1.0).unwrap().pixel(20, 20).unwrap();
+    [p.red(), p.green(), p.blue()]
+}
+
+/// A group with a shadow is finished before it is laid down: what adds up in it doesn't with what is under it. One with a
+/// fill, at 0% too, is drawn as any frame.
+#[test]
+fn a_group_with_a_shadow_is_finished_on_its_own() {
+    let near = |got: [u8; 3], blue: u8| got[2].abs_diff(blue) <= 1;
+    assert!(near(light_in_a_shadowed_frame(false, vec![]), 255));
+    assert!(near(light_in_a_shadowed_frame(true, vec![]), 230), "half of 1 over half of 0.8");
+    let clear = vec![Paint { opacity: 0.0, ..Paint::solid(Color::WHITE) }];
+    assert!(near(light_in_a_shadowed_frame(true, clear), 255));
+}
+
+/// What casts an inner shadow ends the blur's radius outside of the box, however far the shadow moves: at the edge it comes from
+/// it is lighter, and past the far end nothing casts it. One that grows the shape has no end.
+#[test]
+fn what_casts_an_inner_shadow_ends() {
+    let rows = |offset: f64, spread: f64| {
+        let mut d = Document::new("caster");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let id = d.create(page, NodeKind::Rectangle, "Box", 40.0, 10.0, 80.0, 120.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        n.fills = vec![Paint::solid(Color::WHITE)];
+        let s = Shadow { color: Color::BLACK, offset: (0.0, offset), radius: 10.0, spread, ..Shadow::default() };
+        n.effects = vec![Effect { kind: EffectKind::InnerShadow(s), visible: true }];
+        let opts = Options { background: Some(Color::WHITE), ..Default::default() };
+        let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 160, height: 140 }, &opts).unwrap();
+        [10, 129].map(|y| pix.pixel(80, y).unwrap().red())
+    };
+    let [first, last] = rows(20.0, 0.0);
+    assert!((3..=6).contains(&first) && last == 255, "{first}, {last}");
+    assert_eq!(rows(40.0, -20.0)[0], 0);
+}
+
+/// Past a radius of about sixty pixels a shadow is blurred at half the size: along an edge its levels go down by little within a pair of
+/// pixels and by more between two, and the pairs count from the corner of the box.
+#[test]
+fn a_wide_shadow_is_blurred_at_half_the_size() {
+    let steps = |radius: f64, left: f64| {
+        let mut d = Document::new("wide");
+        let page = d.first_page().unwrap();
+        if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+            *system_drawing = true;
+        }
+        let board = d.create(page, NodeKind::Frame, "Board", 0.0, 0.0, 280.0, 40.0).unwrap();
+        let n = d.get_mut(board).unwrap();
+        (n.fills, n.clip) = (vec![Paint::solid(Color::WHITE)], true);
+        let id = d.create(board, NodeKind::Rectangle, "Box", left, -300.0, 440.0, 900.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        n.fills = vec![Paint::solid(Color::BLACK)];
+        let s = Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius, spread: 0.0, ..Shadow::default() };
+        n.effects = vec![Effect { kind: EffectKind::DropShadow(s), visible: true }];
+        let p = crate::render_node(&d, board, 1.0).unwrap();
+        let at = |x: u32| i32::from(p.pixel(x, 20).unwrap().red());
+        // Within pairs that start on even pixels, and between them.
+        [150, 151].map(|from| (0..15).map(|i| at(from + 2 * i + 1) - at(from + 2 * i)).sum::<i32>())
+    };
+    let [within, between] = steps(100.0, -300.0);
+    assert!(between > 2 * within, "{within}, {between}");
+    let [between, within] = steps(100.0, -301.0);
+    assert!(between > 2 * within, "from an odd pixel: {within}, {between}");
+    let [within, between] = steps(60.0, -300.0);
+    assert!((between - within).abs() < 8, "{within}, {between}");
+}

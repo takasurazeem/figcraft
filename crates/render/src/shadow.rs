@@ -194,17 +194,20 @@ pub struct System {
     half: bool,
     /// It is in a frame that clips (see [`inner_shadow`]).
     framed: bool,
+    /// Where the larger pixels of a wide shadow count from, on the image: the corner of the shape that casts it, and for
+    /// a group's that of the layer that is exported.
+    corner: (i64, i64),
 }
 
 impl From<bool> for System {
     fn from(drawing: bool) -> Self {
-        System { drawing, on: None, half: false, framed: false }
+        System { drawing, on: None, half: false, framed: false, corner: (0, 0) }
     }
 }
 
 impl System {
     pub(crate) fn on(drawing: bool, on: Image) -> Self {
-        System { drawing, on: Some(on), half: false, framed: false }
+        System { drawing, on: Some(on), half: false, framed: false, corner: (0, 0) }
     }
 
     /// For what is drawn again at half the size ([`crate::system_backdrop`]), or not.
@@ -217,6 +220,11 @@ impl System {
         System { framed, ..self }
     }
 
+    /// With the larger pixels of a wide shadow counted from `corner` of the image.
+    pub(crate) fn starting_at(self, corner: (i64, i64)) -> Self {
+        System { corner, ..self }
+    }
+
     /// How wide the box is that softens a shadow of `radius` pixels. At half the size it is half the one for the
     /// whole size, not that for half the radius.
     fn box_of(self, radius: f64) -> f64 {
@@ -226,7 +234,11 @@ impl System {
 
     /// Blurs the coverage `p` of a shadow of `radius` pixels.
     fn soften(self, p: &mut Pixmap, radius: f64) {
-        if self.drawing && radius.is_finite() && radius > 0.0 {
+        if self.drawing && radius.is_finite() && radius > SHADOW_HALVED_PAST && !self.half {
+            let on = self.on.map_or((0, 0), |on| on.at);
+            let start = |corner: i64, at: i32| (corner - i64::from(at)).rem_euclid(2) as usize;
+            soften_at_half(p, radius, (start(self.corner.0, on.0), start(self.corner.1, on.1)));
+        } else if self.drawing && radius.is_finite() && radius > 0.0 {
             fx::part_box_blur(p, self.box_of(radius));
         } else {
             fx::blur(p, radius / 2.0);
@@ -236,6 +248,36 @@ impl System {
     /// For a pixmap whose top-left lies at `at` on this one.
     fn at_pixel(self, at: (i32, i32)) -> Self {
         System { on: self.on.map(|i| i.at_pixel(at)), ..self }
+    }
+}
+
+/// The radius (pixels) from which the system casts a text's shadow from its letters as designed, not as fitted to the pixels.
+/// (Measured: at 2 it doesn't, at 25 it does; how it blurs changes at 10, see [`fx::shadow_box`].)
+const DESIGNED_FROM: f64 = 10.0;
+
+/// The radius (pixels) past which the system blurs a shadow at half the size. (Measured: 60 isn't, 75 is.)
+const SHADOW_HALVED_PAST: f64 = 64.0;
+
+/// Blurs the coverage `p` of a shadow of `radius` pixels at half the size, in pixels twice as large, the first of which starts
+/// `before` this many of the pixmap's.
+fn soften_at_half(p: &mut Pixmap, radius: f64, before: (usize, usize)) {
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    let size = ((w + before.0).div_ceil(2), (h + before.1).div_ceil(2));
+    let Some(mut half) = Pixmap::new(size.0 as u32, size.1 as u32) else { return };
+    let from = p.data().as_chunks::<4>().0;
+    let at = |x: usize, y: usize| {
+        let near = |v: usize, before: usize, n: usize| v.saturating_sub(before).min(n - 1);
+        from.get(near(y, before.1, h) * w + near(x, before.0, w)).copied().unwrap_or_default()
+    };
+    for (i, to) in half.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i % size.0 * 2, i / size.0 * 2);
+        let four = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
+        *to = std::array::from_fn(|c| ((four.iter().map(|v| u32::from(v[c])).sum::<u32>() + 2) / 4) as u8);
+    }
+    fx::part_box_blur(&mut half, fx::shadow_box((radius / 2.0).min(2.0 * fx::MAX_SIGMA)));
+    let small = crate::system_backdrop::Smaller { pix: half, by: 2, at: (-(before.0 as i64), -(before.1 as i64)) };
+    if let Some(whole) = crate::system_backdrop::enlarged(&small, (p.width(), p.height())) {
+        *p = whole;
     }
 }
 
@@ -319,8 +361,12 @@ pub struct Caster<'a> {
     /// pixels, and those cast from its outline.
     pub cover: Option<Pixmap>,
     pub solid_cover: Option<Pixmap>,
+    /// See [`System::starting_at`].
+    pub(crate) corner: (i64, i64),
     /// See [`solid_outline`].
     pub solid: Option<Vec<Outline>>,
+    /// The same with a text's letters as designed, where they are drawn fitted to the pixels: the system casts soft shadows from those.
+    designed: Option<Vec<Outline>>,
     /// The node's opacity, which the layer is drawn over its shadows at.
     pub opacity: f32,
     /// See [`translucent_cover`].
@@ -375,7 +421,9 @@ impl<'a> Caster<'a> {
         let draw = |c: Vec<Outline>| spread_alpha(&c, 0.0, xf, layer.width(), layer.height(), system);
         let cover = hiding_cover(doc, n, false).map(drawn).and_then(draw);
         let solid_cover = hiding_cover(doc, n, true).map(drawn).and_then(draw);
-        let solid = solid_outline(doc, n).map(drawn);
+        let solid = solid_outline(doc, n);
+        let designed = solid.clone().filter(|_| system && letters.is_some());
+        let solid = solid.map(drawn);
         let translucent = translucent_cover(doc, n);
         Caster {
             layer,
@@ -384,17 +432,25 @@ impl<'a> Caster<'a> {
             silhouette,
             cover,
             solid_cover,
+            corner: (0, 0),
             solid,
+            designed,
             opacity: n.opacity.clamp(0.0, 1.0),
             translucent,
             unfilled: system && unfilled(n),
             blends: blends_alone(n),
-            group: system && matches!(n.kind, NodeKind::Group),
+            group: system && holds_only(n),
             system,
             on: None,
             half: false,
         }
     }
+}
+
+/// Whether `n` paints nothing of its own round what it holds: a group, or a frame without fills and strokes (a symbol and
+/// its instances aren't: they hide their shadows as a shape does, and so does a frame with a fill at 0%).
+pub(crate) fn holds_only(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group) || matches!(n.kind, NodeKind::Frame) && !n.fills.iter().any(|f| f.visible) && !n.has_visible_stroke()
 }
 
 /// Whether `n` is a symbol's instance without the symbol's fills.
@@ -453,10 +509,11 @@ pub fn cut(cover: &BezPath, solid: &[Outline], s: &Shadow, xf: Affine, offset: (
 /// included, or (layers that aren't one outline) behind its pixels.
 pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     let (w, h) = (c.layer.width(), c.layer.height());
-    let system = System { drawing: c.system, on: c.on, half: c.half, framed: false };
+    let system = System { drawing: c.system, on: c.on, half: c.half, framed: false, corner: c.corner };
     let (dx, dy) = (s.offset.0 * c.scale, s.offset.1 * c.scale);
     let spread = if s.spread.is_finite() { s.spread } else { 0.0 };
-    let solid = c.solid.as_deref().filter(|_| s.from_outline);
+    let soft = s.radius * c.scale >= DESIGNED_FROM;
+    let solid = c.designed.as_deref().filter(|_| soft).or(c.solid.as_deref()).filter(|_| s.from_outline);
     let mut sh = match solid.or_else(|| c.silhouette.as_deref().filter(|_| spread != 0.0)) {
         Some(sil) if dx.is_finite() && dy.is_finite() => {
             cast_alpha(sil, spread, Affine::translate((dx, dy)) * c.xf, w, h, system, s.radius * c.scale > 0.0)?
@@ -541,17 +598,19 @@ fn inner_shadow_cut(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
     let back = -i32::try_from(pad).ok()?;
     let around = system.at_pixel((back, back));
     let big = cast_alpha(std::slice::from_ref(shape), -spread, at, w + pad * 2, h + pad * 2, around, s.radius * scale > 0.0)?;
-    // The system casts it from a frame round the shape, no wider than the shadow needs at the
-    // shape's edge: its blur falls a little short there.
-    let frame = system.drawing.then(|| {
+    // The system casts it from a frame round the shape, which ends the blur's radius outside of its box however far
+    // the shadow moves: it falls a little short at the edge it comes from. One that grows the shape leaves no end.
+    let frame = (system.drawing && spread >= 0.0).then(|| {
         let shift = Affine::translate((f64::from(pad), f64::from(pad))) * xf;
-        let round = (s.radius.abs() * scale).ceil() + spread.abs() * scale;
-        let area = figcraft_geom::transform_rect_bbox(shift, Shape::bounding_box(&shape.0)).inflate(round + dx.abs(), round + dy.abs());
+        let own = figcraft_geom::transform_rect_bbox(shift, Shape::bounding_box(&shape.0));
+        let round = s.radius.abs() * scale;
+        // Without a blur it is as wide as the shadow needs.
+        let area = if round > 0.0 { own.inflate(round, round) } else { own.inflate(spread * scale + dx.abs(), spread * scale + dy.abs()) };
         // To whole pixels, but for a frame that clips: there one that is only half in it isn't.
         const HAIR: f64 = 1e-6;
         if system.framed { area } else { area.inflate(-HAIR, -HAIR).expand() }
     });
-    inner_from(big, pad, (w, h), scale, system, s, frame, edge)
+    inner_from(big, pad, (w, h), scale, around, s, frame, edge)
 }
 
 /// An inner shadow without a blur or a spread as the system draws it: what lies in only one of the shape's box and the shape
@@ -604,7 +663,7 @@ pub fn inner_shadow_of(cover: &Pixmap, scale: f64, system: impl Into<System>, s:
     let mut big = Pixmap::new(cover.width() + pad * 2, cover.height() + pad * 2)?;
     big.draw_pixmap(at + whole_px(dx), at + whole_px(dy), cover.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     fx::morph(&mut big, -whole_px(spread));
-    inner_from(big, pad, (cover.width(), cover.height()), scale, system, s, None, Some(cover))
+    inner_from(big, pad, (cover.width(), cover.height()), scale, system.at_pixel((-at, -at)), s, None, Some(cover))
 }
 
 /// The inner shadow `s` from `big`: what casts it (the shape at the shadow's offset, less its
@@ -836,7 +895,11 @@ pub fn outline_drop_shadow(
     if system && smaller > 1 {
         fx::part_box_blur(&mut low, own.box_of(radius) / k);
     } else {
-        own.soften(&mut low, radius / k);
+        // The larger pixels of a wide one count from the shape's own corner.
+        let own = outlines.iter().map(|(p, _)| figcraft_geom::transform_rect_bbox(small, Shape::bounding_box(p))).reduce(|a, b| a.union(b))?;
+        let on = place.on.map_or((0, 0), |on| on.at);
+        let at = |v: f64, on: i32| (v + 1e-3).floor() as i64 + i64::from(on);
+        place.starting_at((at(own.x0, on.0), at(own.y0, on.1))).soften(&mut low, radius / k);
     }
     let mut out = Pixmap::new(w, h)?;
     // The system cuts it before it takes its colour ([`cut_and_tint`]).

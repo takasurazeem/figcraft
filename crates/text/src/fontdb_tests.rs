@@ -641,6 +641,34 @@ fn shaping_adds_no_tracking() {
     }
 }
 
+/// The letter spacing an import gives a system text holds its font's tracking: a letter that comes from another font
+/// doesn't take that.
+#[test]
+fn a_fallbacks_letters_leave_the_tracking_out() {
+    let family = "Tracked Alone";
+    let font = super::fallback_tests::synthetic_font_with_advance(family, 500);
+    let mut stat = vec![0; 20];
+    stat[..4].copy_from_slice(&0x0001_0001u32.to_be_bytes());
+    crate::load_font_bytes(with_tables(&font, &[(b"STAT", stat), (b"trak", synthetic_trak())]));
+    let mut t = figcraft_doc::TextData::new("a\u{e9}a");
+    t.style.font_family = family.into();
+    t.style.font_size = 10.0;
+    t.style.letter_spacing = figcraft_doc::LetterSpacing::Pixels(-0.08);
+    let advances =
+        |t: &figcraft_doc::TextData| crate::layout(t, None, None).glyphs.iter().map(|g| (g.face.family.clone(), g.advance)).collect::<Vec<_>>();
+    let mut plain = t.clone();
+    plain.style.letter_spacing = figcraft_doc::LetterSpacing::Pixels(0.0);
+    (t.system_text, plain.system_text) = (true, true);
+    let (with, without) = (advances(&t), advances(&plain));
+    assert!(with[0].0 == family && with[1].0 != family, "{with:?}");
+    assert!((with[0].1 - without[0].1 + 0.08).abs() < 1e-6);
+    // Taken out where there was none: the letters from the other font stay apart by what is over.
+    assert!(
+        (with[1].1 - without[1].1 + 0.08).abs() < 1e-6
+            && (without[1].1 - advances(&figcraft_doc::TextData { system_text: false, ..plain })[1].1 - 0.08).abs() < 0.01
+    );
+}
+
 /// A face is found by its PostScript name (ignoring case), loaded or only scanned: the family and
 /// style it is offered under.
 #[test]

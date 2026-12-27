@@ -154,6 +154,11 @@ impl std::fmt::Debug for Face {
 }
 
 impl Face {
+    /// Whether the font has tracking of its own ([`Self::tracking`]).
+    pub fn is_tracked(&self) -> bool {
+        !self.track.is_empty()
+    }
+
     /// The tracking the font's `trak` table gives text of `size` (pixels per glyph; 0 without a
     /// table): Apple's platform text engine adds it on its own, FigCraft's doesn't.
     pub fn tracking(&self, size: f64) -> f64 {
