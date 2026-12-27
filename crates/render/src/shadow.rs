@@ -528,7 +528,7 @@ fn inner_shadow_cut(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
     if !(dx.is_finite() && dy.is_finite()) {
         return None;
     }
-    if system.drawing && system.framed && s.radius * scale == 0.0 && spread == 0.0 {
+    if system.drawing && s.radius * scale == 0.0 && spread == 0.0 {
         return sharp_inner(shape, (w, h), xf, scale, system, s, edge);
     }
     // A buffer padded by the shadow's reach, with the shape drawn at its offset: everything outside
@@ -554,7 +554,7 @@ fn inner_shadow_cut(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
     inner_from(big, pad, (w, h), scale, system, s, frame, edge)
 }
 
-/// An inner shadow without a blur or a spread in a frame that clips, as the system draws it: what lies in only one of the shape's box and the shape
+/// An inner shadow without a blur or a spread as the system draws it: what lies in only one of the shape's box and the shape
 /// at the shadow's offset, the box as large as whole pixels are. So one a pixel down shows at both ends of a shape that
 /// starts within a pixel, not of one that only ends within one. Where the
 /// offset isn't in whole pixels the box is half a pixel larger all round, no more than to whole pixels.

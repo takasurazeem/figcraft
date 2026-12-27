@@ -246,12 +246,13 @@ fn beside_a_shadow_that_moves_down(clip: bool, shadow: bool) -> u8 {
     pix.pixel(4, 12).unwrap().green()
 }
 
-/// A shadow in a frame that clips comes from no further out at a side than it moves that way: one that only moves down
-/// leaves the upright sides alone, also where they cross a pixel. In other shapes a part of it shows there.
+/// A sharp shadow comes from no further out at a side than it moves that way: one that only moves down leaves the upright
+/// sides alone, also where they cross a pixel.
 #[test]
 fn an_inner_shadow_that_moves_down_leaves_a_frames_sides() {
-    assert_eq!(beside_a_shadow_that_moves_down(true, true), beside_a_shadow_that_moves_down(true, false));
-    assert!(beside_a_shadow_that_moves_down(false, true) < beside_a_shadow_that_moves_down(false, false) - 20);
+    for clip in [true, false] {
+        assert_eq!(beside_a_shadow_that_moves_down(clip, true), beside_a_shadow_that_moves_down(clip, false), "{clip}");
+    }
 }
 
 /// A shadow that is narrower than what casts it leaves a strip of the shape's edge free, where it shows through a
