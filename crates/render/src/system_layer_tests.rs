@@ -320,6 +320,10 @@ fn stacked_fills_are_cut_one_by_one() {
     n.fills[1].opacity = 0.996;
     let alpha = drawn(&d, page).pixel(10, 30).unwrap().alpha();
     assert!(alpha.abs_diff(191) <= 1, "{alpha}");
+    // Under an opaque one there is no other.
+    d.get_mut(id).unwrap().fills[1].opacity = 1.0;
+    let alpha = drawn(&d, page).pixel(10, 30).unwrap().alpha();
+    assert!(alpha.abs_diff(128) <= 1, "{alpha}");
 }
 
 /// Under an opaque fill a blur is left out: it doesn't show along the edge either.

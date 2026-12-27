@@ -2730,7 +2730,7 @@ fn sees_backdrop(doc: &Document, n: &Node) -> bool {
     doc.subtree(n.id).iter().skip(1).any(|c| doc.node(*c).is_some_and(backdrop::has_effects))
 }
 
-/// The paints from the last one that hides those under it: the system draws a text's letters in no others, so
+/// The paints from the last one that hides those under it: the system draws a text's letters, or a shape, in no others, so
 /// their edges aren't covered twice.
 fn from_opaque(paints: &[Paint]) -> &[Paint] {
     let hides =
@@ -3013,7 +3013,8 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     fill_vector_regions(ctx, pix, n, network, xf);
                 } else if let Some((path, rule)) = &outline {
                     let snapped = snapped_box(ctx, n, xf).map(|s| figcraft_geom::transform_rect_bbox(xf.inverse(), s).to_path(0.1));
-                    fill_outline(ctx, pix, n, &n.fills, snapped.as_ref().unwrap_or(path), *rule, xf);
+                    let fills = if ctx.system_drawing && !n.kind.is_frame_like() { from_opaque(&n.fills) } else { &n.fills };
+                    fill_outline(ctx, pix, n, fills, snapped.as_ref().unwrap_or(path), *rule, xf);
                 }
             }
             if !cut {
