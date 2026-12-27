@@ -387,7 +387,7 @@ pub(crate) fn keep_within(p: &mut Pixmap, area: figcraft_geom::Rect) {
 /// Core Graphics' own shadows are): its radius in pixels, and the width of the box they
 /// average it over three times each way, a pixel at either end counting in part. Measured on the
 /// edges of black shadows in such exports; between two radii, and past the last, the width goes on in a line.
-const SHADOW_BOXES: [(f64, f64); 34] = [
+const SHADOW_BOXES: [(f64, f64); 33] = [
     (0.0, 1.295),
     (0.2, 1.297),
     (0.25, 1.2985),
@@ -415,7 +415,6 @@ const SHADOW_BOXES: [(f64, f64); 34] = [
     (16.0, 14.964),
     (20.0, 18.246),
     (24.0, 21.579),
-    (25.0, 23.118),
     (30.0, 26.584),
     (40.0, 34.917),
     (46.0, 39.884),
