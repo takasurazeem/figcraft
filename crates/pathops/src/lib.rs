@@ -47,6 +47,7 @@ mod rounded_side_strokes_tests;
 mod sides_tests;
 #[cfg(test)]
 mod sliver_tests;
+pub mod system_dash;
 pub mod trace;
 #[cfg(test)]
 mod trace_tests;

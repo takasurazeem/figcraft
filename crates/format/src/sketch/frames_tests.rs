@@ -49,7 +49,8 @@ fn corners_from_the_style() {
     assert_eq!(node(&doc, "Each").corners.radii, [1.0, 2.0, 3.0, 4.0]);
     assert_eq!(node(&doc, "Smooth").corners.radii, [12.0; 4]);
     assert!((node(&doc, "Smooth").corners.smoothing - 0.6).abs() < 1e-9);
-    assert!(node(&doc, "Smooth").corners.smooth_by_side && !node(&doc, "Each").corners.smooth_by_side);
+    // Round ones too: each arc is then one curve.
+    assert!(node(&doc, "Smooth").corners.smooth_by_side && node(&doc, "Each").corners.smooth_by_side);
     assert_eq!(node(&doc, "Each").corners.smoothing, 0.0);
     assert_eq!(node(&doc, "Card").corners.radii, [16.0; 4]);
 }

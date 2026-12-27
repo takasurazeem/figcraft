@@ -139,7 +139,8 @@ pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style:
 }
 
 /// [`rounded_rect`] with each side of a corner smoothed as far as that side has room, not both only
-/// as far as the shorter one allows: a capsule's ends ease into its long sides.
+/// as far as the shorter one allows: a capsule's ends ease into its long sides. Each corner's arc is one curve however
+/// large it is, as in the app such corners come from.
 pub fn rounded_rect_by_side(width: f64, height: f64, radii: Radii, smoothing: f64) -> BezPath {
     cornered_rect(width, height, radii, smoothing, CornerStyle::Round, true)
 }
@@ -179,7 +180,7 @@ fn cornered_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style: C
     path.move_to((profiles(0, radii[0]).1.p, 0.0));
     for (i, (c, din, dout, r)) in corners.into_iter().enumerate() {
         if style.is_round() {
-            append_corner(&mut path, c, din, dout, profiles((i + 1) % 4, r));
+            append_corner(&mut path, c, din, dout, profiles((i + 1) % 4, r), by_side);
         } else if r == 0.0 {
             path.line_to(c);
         } else {
@@ -290,7 +291,7 @@ fn corner_profile(r: f64, smoothing: f64, max_p: f64) -> CornerProfile {
 }
 
 /// The `corner` reached along `din` with the profile `to` and left along `dout` with `from`.
-fn append_corner(path: &mut BezPath, corner: Point, din: Vec2, dout: Vec2, (to, from): (CornerProfile, CornerProfile)) {
+fn append_corner(path: &mut BezPath, corner: Point, din: Vec2, dout: Vec2, (to, from): (CornerProfile, CornerProfile), one_curve: bool) {
     // position = corner - back * din + side * dout
     let at = |back: f64, side: f64| corner - din * back + dout * side;
     if to.r <= 0.0 {
@@ -317,8 +318,14 @@ fn append_corner(path: &mut BezPath, corner: Point, din: Vec2, dout: Vec2, (to, 
         sweep -= TAU;
     }
     if sweep.abs() > 1e-9 {
-        let arc = kurbo::Arc::new(center, (r, r), a0, sweep, 0.0);
-        arc.to_cubic_beziers(arc_tolerance(r), |p1, p2, p| path.curve_to(p1, p2, p));
+        if one_curve {
+            let reach = 4.0 / 3.0 * (sweep / 4.0).tan() * r;
+            let along = |angle: f64| Vec2::new(-angle.sin(), angle.cos()) * reach;
+            path.curve_to(p3 + along(a0), p4 - along(a1), p4);
+        } else {
+            let arc = kurbo::Arc::new(center, (r, r), a0, sweep, 0.0);
+            arc.to_cubic_beziers(arc_tolerance(r), |p1, p2, p| path.curve_to(p1, p2, p));
+        }
     }
     let end = at(0.0, p);
     if a + b + c > 1e-9 {

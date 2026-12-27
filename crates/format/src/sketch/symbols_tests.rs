@@ -685,6 +685,34 @@ fn a_smart_layout_makes_room_for_a_swapped_symbol() {
     assert_eq!((back.height, head.height), (36.0, 30.0));
 }
 
+/// In a symbol that doesn't adjust its content on resizing, the background stays as long as it is.
+#[test]
+fn a_smart_layout_that_keeps_its_content_keeps_its_background() {
+    let mut masters = smart_card();
+    masters[0]["resizesContent"] = json!(0);
+    let (doc, _) = open(vec![instance("I", "SC", 0.0, 0.0, 40.0, 2.0, &[("Head_symbolID", json!(""))])], masters);
+    let (i, _) = instance_of(&doc, "I");
+    let (line, back) = (inside(&doc, i, "Line"), inside(&doc, i, "Back"));
+    assert_eq!((line.transform.translation().y, line.height, back.height), (0.0, 2.0, 16.0));
+}
+
+/// An override its symbol has turned off stays in the file and does nothing.
+#[test]
+fn an_override_the_symbol_has_turned_off_does_nothing() {
+    let words = |id: &str| text(id, 0.0, 0.0, 80.0, 20.0, "Go", &[(0, 2, "Helvetica", 14.0, BLACK)]);
+    let mut m = master("M", "S", "Main", 80.0, 40.0, vec![words("Fixed"), words("Free")]);
+    let property = |name: &str, on: bool| json!({"_class": "MSImmutableOverrideProperty", "overrideName": name, "canOverride": on});
+    m["overrideProperties"] = json!([property("Fixed_stringValue", false), property("Free_stringValue", true)]);
+    let over = [("Fixed_stringValue", json!("Went")), ("Free_stringValue", json!("Went"))];
+    let (doc, _) = open(vec![instance("I", "S", 0.0, 0.0, 80.0, 40.0, &over)], vec![m]);
+    let (i, _) = instance_of(&doc, "I");
+    let says = |name: &str| match &inside(&doc, i, name).kind {
+        NodeKind::Text(t) => t.characters.clone(),
+        _ => panic!("not a text"),
+    };
+    assert_eq!([says("Fixed"), says("Free")], ["Go", "Went"]);
+}
+
 /// One it hides goes with the space after it.
 #[test]
 fn a_smart_layout_closes_up_over_a_hidden_layer() {

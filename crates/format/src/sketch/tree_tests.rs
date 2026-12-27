@@ -314,3 +314,18 @@ fn smooth_corners_without_an_amount_are_smoothed_by_60_percent() {
     let of = |name: &str| doc.nodes().find(|n| n.name == name).unwrap().corners.smoothing;
     assert_eq!((of("Old"), of("Mild"), of("None")), (0.6, 0.2, 0.0));
 }
+
+/// Corners too large for their sides grow together until a side is full; what isn't on that goes on to its own radius.
+#[test]
+fn corners_too_large_for_their_box_share_its_sides() {
+    let radii = |w: f64, h: f64, r: [f64; 4]| {
+        let l = styled(rect("Box", 0.0, 0.0, w, h), "corners", json!({"_class": "MSImmutableStyleCorners", "radii": r, "style": 1}));
+        let (doc, _) = open(vec![l]);
+        node(&doc, "Box").corners.radii.map(|v| (v * 1000.0).round() / 1000.0)
+    };
+    assert_eq!(radii(120.0, 60.0, [80.0, 30.0, 0.0, 0.0]), [60.0, 30.0, 0.0, 0.0]);
+    assert_eq!(radii(100.0, 60.0, [80.0, 60.0, 0.0, 0.0]), [50.0, 50.0, 0.0, 0.0]);
+    assert_eq!(radii(120.0, 90.0, [1000.0, 10.0, 0.0, 0.0]), [90.0, 10.0, 0.0, 0.0]);
+    // Those that fit are left as they are.
+    assert_eq!(radii(120.0, 90.0, [20.0, 30.0, 40.0, 5.0]), [20.0, 30.0, 40.0, 5.0]);
+}

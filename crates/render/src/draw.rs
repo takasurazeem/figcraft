@@ -2281,6 +2281,25 @@ fn draw_system_line(ctx: &Ctx, pix: &mut Pixmap, n: &Node, path: &BezPath, (area
     paint_border(ctx, pix, n, (&cover, place), area.bounds(), xf)
 }
 
+/// The dashes round `n`'s closed outline `path` where the system's graphics put them (cached); `None` where they don't
+/// draw it, or it has none.
+fn system_dashes(ctx: &Ctx, n: &Node, path: &BezPath, closed: bool) -> Option<Arc<BezPath>> {
+    let props = &n.stroke;
+    if !ctx.system_drawing || !closed || props.dashes.is_empty() {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_path(path, &mut h);
+    format!("system {props:?}").hash(&mut h);
+    let key = h.finish();
+    if let Some(p) = locked(stroke_cache()).get(key) {
+        return Some(p);
+    }
+    let out = Arc::new(figcraft_pathops::system_dash::system_dash_outline(path, props)?);
+    locked(stroke_cache()).insert(key, out.clone());
+    Some(out)
+}
+
 /// `n`'s line, `width` wide, for the system to draw; `None` for one with ends it has none of.
 fn system_line(n: &Node, width: f64) -> Option<crate::system_path::Line> {
     use figcraft_doc::StrokeCap;
@@ -2333,6 +2352,11 @@ fn is_one_surface(n: &Node) -> bool {
     fills.peek().is_some()
         && fills.all(|f| plain(f.blend))
         && n.effects.iter().filter(|e| e.visible).all(|e| !matches!(&e.kind, EffectKind::DropShadow(s) if !plain(s.blend)))
+}
+
+/// Whether several fills of `n` show, one over the other.
+fn shows_several(n: &Node) -> bool {
+    n.fills.iter().filter(|f| f.visible && f.opacity > 0.0).count() > 1
 }
 
 /// The paints from the last one that hides those under it: the system draws a text's letters in no others, so
@@ -2491,7 +2515,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     bordered.set(draw_system_border(&Ctx { under: Some(&under), cut: None, ..*ctx }, p, n, (path, *rule), Border::Together, at));
                 }
             };
-            // The system's graphics cut each fill and inner shadow on its own; as one surface where a
+            // The system's graphics cut each fill and inner shadow on its own; as one surface, several fills too, where a
             // plain fill shows and nothing under it blends by a mode of its own.
             let each = ctx.system_drawing && !is_one_surface(n);
             let surface = Surface { contents: (with_contents || border == Some(Border::Together)).then_some(&contents), apart: each, ..surface };
@@ -2505,7 +2529,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             let from_pixels = surface.inner.is_some() && shadow::inner_from_pixels(doc, n);
             // With what the frame clips the fills are one surface still.
             let apart = each && surface.contents.is_none() && surface.back.is_none();
-            let cut = surface.shares_edge()
+            let cut = (surface.shares_edge() || ctx.system_drawing && shows_several(n))
                 && !apart
                 && !splatted
                 && closed
@@ -2552,7 +2576,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                     if border == Some(Border::Over) && draw_system_border(ctx, pix, n, (&g, rule), Border::Over, xf) {
                         return;
                     }
-                    let area = stroke_area(n, &g, closed);
+                    let area = system_dashes(ctx, n, &g, closed).unwrap_or_else(|| stroke_area(n, &g, closed));
                     if let Some(tp) = ts_path(&area) {
                         if draw_system_line(ctx, pix, n, &g, (&tp, stroke_rule(n, closed)), xf) {
                             return;

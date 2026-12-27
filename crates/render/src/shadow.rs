@@ -313,6 +313,8 @@ pub struct Caster<'a> {
     pub opacity: f32,
     /// See [`translucent_cover`].
     pub translucent: Option<BezPath>,
+    /// See [`blends_alone`].
+    blends: bool,
     /// Its shadows blur as the system's do ([`Document::system_drawing`], [`System::soften`]).
     pub system: bool,
     /// Where its layer lies on the image, where that is known.
@@ -360,11 +362,19 @@ impl<'a> Caster<'a> {
             solid,
             opacity: n.opacity.clamp(0.0, 1.0),
             translucent,
+            blends: blends_alone(n),
             system,
             on: None,
             half: false,
         }
     }
+}
+
+/// Whether a fill of `n` blends by a mode of its own, and `n` is no glass: the system then colours its shadows whole
+/// and cuts that.
+fn blends_alone(n: &Node) -> bool {
+    n.fills.iter().any(|f| f.visible && f.blend != figcraft_color::BlendMode::Normal)
+        && !n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::Glass(_)))
 }
 
 /// What covers the shadows node `n` casts from its outline and hides (see [`hiding_cover`]), as one
@@ -426,11 +436,13 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
         }
         _ => None,
     };
-    cut_and_tint(&mut sh, s, shade(s, c.scale, system, Shade::Drop), |sh| match (&shown, if s.from_outline { &c.solid_cover } else { &c.cover }) {
-        _ if s.show_behind => {}
-        (Some(shown), _) => fx::mask_by(sh, shown, false),
-        (_, Some(cover)) => fx::hide_behind(sh, cover, c.layer, c.opacity),
-        _ => fx::mask_by(sh, c.layer, true),
+    cut_and_tint(&mut sh, s, shade(s, c.scale, system, Shade::Drop), !c.blends, |sh| {
+        match (&shown, if s.from_outline { &c.solid_cover } else { &c.cover }) {
+            _ if s.show_behind => {}
+            (Some(shown), _) => fx::mask_by(sh, shown, false),
+            (_, Some(cover)) => fx::hide_behind(sh, cover, c.layer, c.opacity),
+            _ => fx::mask_by(sh, c.layer, true),
+        }
     });
     Some(sh)
 }
@@ -442,10 +454,10 @@ fn shade(s: &Shadow, scale: f64, system: System, soft: Shade) -> Option<Shade> {
 }
 
 /// Gives the coverage `sh` of the shadow `s` its colour, and `cut`s it: the system cuts it first, so that what is
-/// left takes its share of the colour once.
-fn cut_and_tint(sh: &mut Pixmap, s: &Shadow, shade: Option<Shade>, cut: impl FnOnce(&mut Pixmap)) {
+/// left takes its share of the colour once, where it is to be cut `first`.
+fn cut_and_tint(sh: &mut Pixmap, s: &Shadow, shade: Option<Shade>, first: bool, cut: impl FnOnce(&mut Pixmap)) {
     let tint = |sh: &mut Pixmap| fx::tint(sh, color4(s.color), shade);
-    if shade.is_some() {
+    if shade.is_some() && first {
         cut(sh);
         tint(sh);
     } else {
@@ -542,7 +554,7 @@ fn inner_from(
         Transform::identity(),
         None,
     );
-    cut_and_tint(&mut out, s, shade(s, scale, system, Shade::Inner), |out| {
+    cut_and_tint(&mut out, s, shade(s, scale, system, Shade::Inner), true, |out| {
         if let Some(edge) = edge {
             fx::mask_by(out, edge, false);
         }

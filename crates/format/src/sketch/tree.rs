@@ -414,8 +414,8 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
         }
         more => {
             // Values repeat to fill the four corners.
-            let all: Vec<f64> = (0..4).map(|i| more.get(i % more.len()).copied().unwrap_or(0.0)).collect();
-            node.insert("rectangleCornerRadii".into(), json!(all));
+            let all = std::array::from_fn(|i| more.get(i % more.len()).copied().unwrap_or(0.0));
+            node.insert("rectangleCornerRadii".into(), json!(grown_radii(l, all)));
         }
     }
     match c.get("style").and_then(Value::as_i64) {
@@ -430,8 +430,38 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
         Some(2) => _ = node.insert("cornerStyle".into(), json!("chamfer")),
         Some(3) => _ = node.insert("cornerStyle".into(), json!("notch")),
         Some(4) => _ = node.insert("cornerStyle".into(), json!("concave")),
-        _ => {}
+        // Round: each arc is one curve, as Sketch draws it.
+        _ => _ = node.insert("cornerSmoothingBySide".into(), json!(true)),
     }
+}
+
+/// The radii (from the top left, clockwise) the corners of layer `l` are drawn with where they don't all fit: they grow
+/// together, and each stops at its own or where a side it is on is full, while the others go on. (FigCraft scales the two
+/// corners of a full side down by one factor.)
+fn grown_radii(l: &Value, radii: [f64; 4]) -> [f64; 4] {
+    let side = |k: &str| l.get("frame").and_then(|f| f.get(k)).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+    let (Some(w), Some(h)) = (side("width"), side("height")) else { return radii };
+    let sides = [w, h, w, h];
+    // The corner after `i`, across side `i`.
+    let next = |i: usize| (i + 1) % 4;
+    let sum = |r: &[f64; 4], i: usize| r[i] + r[next(i)];
+    if (0..4).all(|i| sum(&radii, i) <= sides[i]) {
+        return radii;
+    }
+    let (mut r, mut grows) = ([0.0; 4], radii.map(|v| v > 0.0));
+    // A corner at least stops each time.
+    for _ in 0..4 {
+        let own = (0..4).filter(|i| grows[*i]).map(|i| radii[i] - r[i]);
+        let shared = (0..4).filter_map(|i| {
+            let growing = f64::from(u8::from(grows[i]) + u8::from(grows[next(i)]));
+            (growing > 0.0).then(|| (sides[i] - sum(&r, i)) / growing)
+        });
+        let Some(by) = own.chain(shared).reduce(f64::min) else { break };
+        (0..4).filter(|i| grows[*i]).for_each(|i| r[i] += by.max(0.0));
+        let full = [0, 1, 2, 3].map(|i| sum(&r, i) >= sides[i] - 1e-9);
+        grows = [0, 1, 2, 3].map(|i| grows[i] && r[i] < radii[i] - 1e-9 && !full[i] && !full[(i + 3) % 4]);
+    }
+    r
 }
 
 /// Whether `node` has several fills, one of them with a blend mode of its own, and no effect: behind
@@ -1070,8 +1100,10 @@ fn corner_radii(l: &Value, node: &mut JsonMap<String, Value>) {
     let each: Vec<f64> = pts.iter().map(|p| radius(p.get("cornerRadius"))).collect();
     if each.len() == 4 && each.iter().any(|r| *r > 0.0) {
         node.insert("rectangleCornerRadii".into(), json!(each));
+        node.insert("cornerSmoothingBySide".into(), json!(true));
     } else if radius(l.get("fixedRadius")) > 0.0 {
         node.insert("cornerRadius".into(), json!(radius(l.get("fixedRadius"))));
+        node.insert("cornerSmoothingBySide".into(), json!(true));
     }
 }
 
@@ -1145,8 +1177,15 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             .then(|| n.get("opacity").and_then(Value::as_f64))
             .flatten()
             .filter(|o| o.is_finite() && *o < 1.0);
+        // A border inside the mask lies over what it clips.
+        let over = i.checked_sub(1).and_then(|k| built.get(k)).filter(|(_, copy, _)| *copy).and_then(|(_, _, n)| border_over(n, fade.is_some()));
         let end = if n.get("isMask").and_then(Value::as_bool) == Some(true) {
-            built.iter().skip(i + 1).position(|(b, _, _)| *b).map(|k| i + 1 + k).or_else(|| fade.map(|_| built.len()))
+            built
+                .iter()
+                .skip(i + 1)
+                .position(|(b, _, _)| *b)
+                .map(|k| i + 1 + k)
+                .or_else(|| (fade.is_some() || over.is_some() && i + 1 < built.len()).then_some(built.len()))
         } else {
             None
         };
@@ -1163,7 +1202,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
             }
             _ => i,
         };
-        let masked: Vec<Value> = built
+        let mut masked: Vec<Value> = built
             .get(start..end)
             .unwrap_or_default()
             .iter()
@@ -1178,6 +1217,8 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
                 n
             })
             .collect();
+        let (inside, outside) = if fade.is_some() { (over, None) } else { (None, over) };
+        masked.extend(inside);
         let mut g = JsonMap::new();
         g.insert("type".into(), json!("GROUP"));
         g.insert("name".into(), json!("Mask group"));
@@ -1192,6 +1233,7 @@ pub(crate) fn children(cx: &mut Cx, l: &Value, world: Affine, size: (f64, f64), 
         }
         g.insert("children".into(), Value::Array(masked));
         out.push(Value::Object(g));
+        out.extend(outside);
         i = end;
     }
     out
@@ -1223,6 +1265,26 @@ fn drawn_mask(n: &Value) -> Option<Value> {
     let name = m.get("name").and_then(Value::as_str).unwrap_or("Mask").to_string();
     m.insert("name".into(), json!(format!("{name} (drawn)")));
     Some(copy)
+}
+
+/// The border of a mask's drawn copy `n` alone, when that lies inside it; at full opacity in a group that fades (`faded`).
+fn border_over(n: &Value, faded: bool) -> Option<Value> {
+    let shows =
+        n.get("strokes").and_then(Value::as_array).is_some_and(|l| l.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
+    if !shows || n.get("strokeAlign").and_then(Value::as_str) != Some("INSIDE") {
+        return None;
+    }
+    let mut over = n.clone();
+    let m = over.as_object_mut()?;
+    m.insert("fills".into(), json!([]));
+    m.remove("effects");
+    m.remove("children");
+    if faded {
+        m.remove("opacity");
+    }
+    let name = m.get("name").and_then(Value::as_str).unwrap_or("Mask").replace("(drawn)", "(border)");
+    m.insert("name".into(), json!(name));
+    Some(over)
 }
 
 /// Count the copy of the instance `n` drawn under what it masks against the file's layer and work

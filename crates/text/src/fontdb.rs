@@ -1288,6 +1288,16 @@ impl FontDb {
         self.best(family, style)
     }
 
+    /// The other loaded faces of the family and style of `face`, the one that ranks first before the
+    /// rest: another version of a font may have the characters this one lacks.
+    pub fn namesakes(&self, face: &Face, style: &str) -> Vec<Arc<Face>> {
+        let Some((_, idx)) = self.families.get(&self.key(&face.family)) else { return Vec::new() };
+        let mut faces: Vec<Arc<Face>> =
+            idx.iter().filter_map(|i| self.faces.get(*i)).filter(|f| f.id != face.id && has_style(f, style)).cloned().collect();
+        faces.sort_by_key(|f| std::cmp::Reverse(f.precedence()));
+        faces
+    }
+
     /// The loaded face of `family` nearest `style`.
     fn best(&self, family: &str, style: &str) -> Option<Arc<Face>> {
         let (_, idx) = self.families.get(&self.key(family))?;

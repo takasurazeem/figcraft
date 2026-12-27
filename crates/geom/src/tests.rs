@@ -140,12 +140,16 @@ fn each_side_of_a_corner_is_smoothed_as_far_as_it_has_room() {
     let (both, by_side) = (rounded_rect(100.0, 40.0, [20.0; 4], 0.6), rounded_rect_by_side(100.0, 40.0, [20.0; 4], 0.6));
     // The top side starts where the smoothing ends: 1.6 radii in, not one.
     assert!((left(&both) - 20.0).abs() < 1e-9 && (left(&by_side) - 32.0).abs() < 1e-9, "{} {}", left(&both), left(&by_side));
-    assert!(area(&by_side) < area(&both) && by_side.bounding_box() == Rect::new(0.0, 0.0, 100.0, 40.0));
+    let around = by_side.bounding_box();
+    let off = [around.x0, around.y0, around.x1 - 100.0, around.y1 - 40.0];
+    assert!(area(&by_side) < area(&both) && off.iter().all(|v| v.abs() < 1e-9), "{around:?}");
     // Up and down there is no room: the ends still reach half way, as half circles.
     assert!(by_side.contains(Point::new(1e-3, 20.0)) && !by_side.contains(Point::new(1e-3, 19.0)));
     // With room on both sides, it is the same corner.
     let (a, b) = (rounded_rect(100.0, 90.0, [20.0; 4], 0.6), rounded_rect_by_side(100.0, 90.0, [20.0; 4], 0.6));
-    assert_eq!(a.elements(), b.elements());
+    let points = |p: &BezPath| p.elements().iter().filter_map(kurbo::PathEl::end_point).collect::<Vec<_>>();
+    assert_eq!(a.elements().len(), b.elements().len());
+    assert!(points(&a).iter().zip(points(&b)).all(|(a, b)| (*a - b).hypot() < 1e-9) && (area(&a) - area(&b)).abs() < 1e-9);
 }
 
 #[test]

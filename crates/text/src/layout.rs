@@ -245,6 +245,20 @@ fn exact_line<'a>(text: &TextData, fonts: impl Iterator<Item = (&'a Arc<Face>, f
     Some((asc - desc, cap))
 }
 
+/// The fonts that stand in for the text's own in `items`, each at its size: the system places all the lines of its
+/// `text` by them too.
+fn other_fonts(text: &TextData, items: &[Item], faces: &[Option<Arc<Face>>], styles: &[TextStyle]) -> Vec<(Arc<Face>, f64)> {
+    let mut seen: Vec<(Arc<Face>, f64)> = Vec::new();
+    for it in items.iter().filter(|it| text.system_text && !is_line_break(it.ch)) {
+        let own = faces.get(it.style).and_then(Option::as_ref).is_some_and(|f| f.id == it.face.id);
+        let size = styles.get(it.style).map_or(0.0, |s| sanitize_size(s.font_size));
+        if !own && !seen.iter().any(|(f, s)| f.id == it.face.id && *s == size) {
+            seen.push((it.face.clone(), size));
+        }
+    }
+    seen
+}
+
 /// The styles on a line, in runs. An empty last line has the one at the break before it, as its metrics do.
 fn line_styles(items: &[Item], s: usize, e: usize) -> Vec<usize> {
     let mut on_line: Vec<usize> = items.get(s..e).unwrap_or(&[]).iter().map(|it| it.style).collect();
@@ -600,8 +614,9 @@ fn shape_text(text: &TextData) -> ShapedText {
     for s in &styles {
         let own = dbw.find(&s.font_family, &s.font_style);
         stand_in |= own.is_none();
+        let namesakes = own.as_ref().map_or_else(Vec::new, |f| dbw.namesakes(f, &s.font_style));
         faces.push(own.or_else(|| dbw.stand_in(&s.font_family, &s.font_style)));
-        style_fallbacks.push(dbw.fallbacks_for(&s.font_style));
+        style_fallbacks.push(namesakes.into_iter().chain(dbw.fallbacks_for(&s.font_style)).collect());
     }
     // Colour emoji are their own, large faces (Apple Color Emoji is ~180 MB): they are read only
     // for a text with emoji, or with characters nothing above covers.
@@ -609,6 +624,14 @@ fn shape_text(text: &TextData) -> ShapedText {
         |c: char| is_line_break(c) || c == SOFT_HYPHEN || faces.iter().flatten().any(|f| f.has_char(c)) || fallbacks.iter().any(|f| f.has_char(c));
     let emoji = if chars.iter().any(|c| is_emoji(*c) || !covered(*c)) { dbw.emoji_fallbacks() } else { Vec::new() };
     fallbacks.extend(emoji.iter().cloned());
+    // The faces symbols of private use come from.
+    let lacks = |c: char| SYMBOLS.contains(&c) && faces.iter().flatten().any(|f| !f.has_char(c));
+    let symbols: Vec<Arc<Face>> = if text.system_text && chars.iter().any(|c| lacks(*c)) {
+        let first = dbw.find(SYMBOLS_FAMILY, "Regular").filter(|f| f.family == SYMBOLS_FAMILY);
+        first.iter().cloned().chain(first.as_ref().map_or_else(Vec::new, |f| dbw.namesakes(f, "Regular"))).collect()
+    } else {
+        Vec::new()
+    };
     drop(dbw);
 
     // OpenType features the user toggled (global for the node).
@@ -667,6 +690,13 @@ fn shape_text(text: &TextData) -> ShapedText {
             {
                 return signs.clone();
             }
+            if let Some([c]) = chars.get(i..to)
+                && SYMBOLS.contains(c)
+                && !primary.has_char(*c)
+                && let Some(f) = symbols.iter().find(|f| f.has_char(*c))
+            {
+                return f.clone();
+            }
             let order = first_face.get(i - start).copied().flatten().and_then(|k| orders.get(&k)).map_or(span_fallbacks, Vec::as_slice);
             cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, order)
         };
@@ -707,6 +737,13 @@ fn shape_text(text: &TextData) -> ShapedText {
                     hyphen: None,
                 });
             } else {
+                let upright;
+                let style = if face.id != primary.id && symbols.iter().any(|f| f.id == face.id) {
+                    upright = symbol_style(style);
+                    &upright
+                } else {
+                    style
+                };
                 let seg = Segment { start: seg_start, end: seg_end, style, size, spacing, st_idx, level, exact: text.system_text };
                 shape_segment(&chars, &seg, &face, &features, &soft_hyphens, &mut items);
             }
@@ -722,6 +759,18 @@ fn shape_text(text: &TextData) -> ShapedText {
 /// whatever other font has them (59 of the 63 it has that Roboto lacks).
 const SIGNS: std::ops::RangeInclusive<char> = '\u{2190}'..='\u{27BF}';
 const SIGNS_FAMILY: &str = "Lucida Grande";
+
+/// The private characters the system's symbols have, which macOS takes from the regular style of [`SYMBOLS_FAMILY`]
+/// where a text's own font, of whatever style, has none.
+const SYMBOLS: std::ops::RangeInclusive<char> = '\u{100000}'..='\u{10FFFD}';
+const SYMBOLS_FAMILY: &str = "SF Compact";
+
+/// `style` as those symbols take it: upright and of the regular weight, drawn for their size.
+fn symbol_style(style: &TextStyle) -> TextStyle {
+    let mut s = TextStyle { font_style: "Regular".into(), ..style.clone() };
+    s.variations.insert("opsz".into(), style.font_size);
+    s
+}
 
 /// The glyph a soft hyphen shows at the end of a line in `face`.
 fn hyphen_gid(face: &Face) -> Option<u32> {
@@ -931,6 +980,8 @@ struct BreakPolicy<'a> {
     held: &'a [bool],
     /// Lines end past their last letter's own spacing ([`TextData::system_text`]).
     spaced_ends: bool,
+    /// Tabs go to the stops the system's lines have ([`TAB`]).
+    tabs: bool,
 }
 
 impl BreakPolicy<'_> {
@@ -956,6 +1007,29 @@ impl BreakPolicy<'_> {
     fn splits(self, chars: &[char], a: &Item, b: &Item) -> bool {
         !(a.is_space() || is_line_break(a.ch) || self.allows(a, b)) && (self.holds(b) || crate::breaks::inside_word(chars, b.char_start))
     }
+}
+
+/// How far apart the system's tab stops lie where a text sets none, whatever its size, and how many a line has.
+const TAB: f64 = 28.0;
+const TABS: f64 = 12.0;
+
+/// How far a tab at `x` of its line goes: to the first stop past that.
+fn to_next_tab(x: f64) -> f64 {
+    ((x + 1e-6) / TAB).floor().mul_add(TAB, TAB) - x
+}
+
+/// `items` with the tabs of each of `lines` as wide as it takes to get to a stop, in a `text` the system lays out.
+fn set_tabs(text: &TextData, mut items: Vec<Item>, lines: &[LineRange]) -> Vec<Item> {
+    for (start, end, ..) in lines.iter().filter(|_| text.system_text) {
+        let mut x = 0.0;
+        for it in items.get_mut(*start..*end).unwrap_or_default() {
+            if it.ch == '\t' {
+                (it.adv, it.spacing) = (to_next_tab(x), 0.0);
+            }
+            x += it.adv;
+        }
+    }
+    items
 }
 
 /// The lines (item range, paragraph end, paragraph), wrapped to `wrap_of` (the width for each line
@@ -1010,7 +1084,18 @@ fn break_lines(
             continue;
         }
         let line_indent = line_indent_of(para, para_first_line, it.char_start);
-        let w = it.adv;
+        let tab = policy.tabs && it.ch == '\t';
+        // Past the last stop a tab starts a line.
+        if tab && i > line_start && x >= TAB * TABS {
+            lines.push((line_start, i, false, para));
+            line_start = i;
+            x = 0.0;
+            last_break = None;
+            para_first_line = false;
+            line_in_para += 1;
+            continue;
+        }
+        let w = if tab { to_next_tab(x) } else { it.adv };
         // Hanging punctuation takes no room inside the box.
         let rtl = rtl_para_at(it.char_start);
         let first = first_shown.filter(|f| *f >= line_start);
@@ -1745,14 +1830,14 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         _ => box_width.filter(|w| w.is_finite() && *w > 0.0),
     };
     let held = if text.word_break == WordBreak::KeepAll { crate::breaks::keep_all_holds(&chars) } else { Vec::new() };
-    let policy = BreakPolicy { words: &word_breaks, held: &held, spaced_ends: text.system_text };
+    let policy = BreakPolicy { words: &word_breaks, held: &held, spaced_ends: text.system_text, tabs: text.system_text };
     let breaks = breaker(|wrap_of, saved| {
         let saved = saved.map(|s| SavedStarts { any_width: stand_in, ..s });
         break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang, saved)
     });
     let hung_of = |l: LineRange| hung_width(&items, l, hang, &rtl_para_at);
     let (lines, followed) = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
-    let items = show_hyphens(items, &lines);
+    let items = show_hyphens(set_tabs(text, items, &lines), &lines);
     // The box width a stand-in following the saved lines condenses a wider line to.
     let condense_to = wrap.filter(|_| followed && stand_in).or_else(|| saved_auto_width(text, box_width, stand_in));
     // Line metrics and positions.
@@ -1782,6 +1867,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         LineHeight::Pixels(v) => Some(v),
         _ => None,
     };
+    let others = other_fonts(text, &items, &faces, &styles);
     let mut first_cap = 0.0;
     // The pixel line height all the last line's styles shared, when they did, and how far its
     // baseline sat below its centre (half its ascent less its descent).
@@ -1820,7 +1906,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             let face = faces.get(st).and_then(Option::as_ref).or(default_face.as_ref())?;
             Some((face, sanitize_size(styles.get(st).unwrap_or(&default_style).font_size)))
         });
-        let exact = exact_line(text, fonts);
+        let exact = exact_line(text, fonts.chain(others.iter().map(|(f, size)| (f, *size))));
         let baseline = if on_descent { y + lh - desc } else { y + lh / 2.0 + lean };
         // Trailing spaces (and soft hyphens that draw nothing) don't count for width/alignment.
         let mut vis_end = *e;

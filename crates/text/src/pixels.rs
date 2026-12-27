@@ -27,6 +27,9 @@ const CHORD_OFF: f64 = 0.2;
 const MAX_CHORDS: u32 = 256;
 /// Rounding slack for positions that should sit exactly on a step.
 const HAIR: f64 = 1e-3;
+/// How far (device pixels) below a whole pixel a baseline is still drawn on it: a hair more than the thousandth
+/// places are saved to.
+const LOW: f64 = 1e-3 + 1e-8;
 /// How far short of a step across (device pixels) a letter still starts on it.
 const SHORT: f64 = 1e-3;
 
@@ -43,7 +46,7 @@ impl Glyph {
             return None;
         }
         let steps = steps(px);
-        let at = Point::new(((at.x + SHORT) * steps).floor() / steps, (at.y - HAIR).ceil());
+        let at = Point::new(((at.x + SHORT) * steps).floor() / steps, (at.y - LOW).ceil());
         let mut p = (*self.face.outline_at(self.gid, &self.coords)).clone();
         p.apply_affine(Affine::scale(px / self.face.upem));
         if (px - px.round()).abs() < 1e-3

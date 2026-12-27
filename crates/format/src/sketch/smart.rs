@@ -43,7 +43,7 @@ fn swapped(now: &Value, was: &Value, len: &str, (shared, symbols): (&Shared, &Sy
         return 0.0;
     }
     let mut natural = |l: &Value| {
-        let overrides = super::symbols::overrides(l);
+        let overrides = super::symbols::overrides(l, to);
         let Some(left) = budget.checked_sub(symbols.weight(str_field(l, "symbolID").unwrap_or(""))).filter(|_| !overrides.is_empty()) else {
             return 0.0;
         };
@@ -127,6 +127,8 @@ fn settle(l: &mut Value, was: &Value, file: (&Shared, &Symbols), text: Texts, bu
         return;
     }
     const HAIR: f64 = 1e-6;
+    // A symbol that doesn't adjust its content on resizing keeps what lies behind the rest as long as it is.
+    let adjusts = was.get("resizesContent").is_none_or(|v| v.as_i64() != Some(0) && v.as_bool() != Some(false));
     for (k, was) in kids.iter_mut().zip(before) {
         let (start, end) = (length(was, pos), length(was, pos) + length(was, len));
         // After it: past its end, or lapping over it.
@@ -135,7 +137,8 @@ fn settle(l: &mut Value, was: &Value, file: (&Shared, &Symbols), text: Texts, bu
         if !shown(k) {
             continue;
         }
-        let grown: f64 = changes.iter().filter(|c| !changed && c.0 >= start - HAIR && c.1 <= end + HAIR).map(|c| c.2).sum();
+        let stretches = |c: &&(f64, f64, f64)| !changed && adjusts && c.0 >= start - HAIR && c.1 <= end + HAIR;
+        let grown: f64 = changes.iter().filter(stretches).map(|c| c.2).sum();
         if moved != 0.0 {
             k["frame"][pos] = json!(start + moved);
         }
@@ -210,15 +213,30 @@ fn retyped<'a>(l: &'a Value, was: &Value, out: &mut Vec<&'a str>, depth: usize) 
 
 /// [`settle`] the copy `l` of symbol master `was` for an instance `to` long along its smart layout,
 /// at the master's scale. Where only one text has a new string, it is as long as the instance's length leaves
-/// for it; others are measured.
-pub(super) fn lay_out(l: &mut Value, was: &Value, to: (f64, f64), file: (&Shared, &Symbols), budget: &mut u64) {
-    let Some(((_, len), _)) = layout(was) else { return settle(l, was, file, Texts::Measured, budget, 0) };
+/// for it, or longer where it needs more (then the instance grows with it: true); others are measured.
+pub(super) fn lay_out(l: &mut Value, was: &Value, to: (f64, f64), file: (&Shared, &Symbols), budget: &mut u64) -> bool {
+    let Some(((_, len), _)) = layout(was) else {
+        settle(l, was, file, Texts::Measured, budget, 0);
+        return false;
+    };
     let mut texts = Vec::new();
     retyped(l, was, &mut texts, 0);
-    let [text] = texts[..] else { return settle(l, was, file, Texts::Measured, budget, 0) };
+    let [text] = texts[..] else {
+        settle(l, was, file, Texts::Measured, budget, 0);
+        return false;
+    };
     let text = text.to_string();
     let mut without = l.clone();
     settle(&mut without, was, file, Texts::Kept, budget, 0);
-    let left = if len == "width" { to.0 } else { to.1 } - length(&without, len);
+    let to = if len == "width" { to.0 } else { to.1 };
+    let left = to - length(&without, len);
+    let mut measured = l.clone();
+    settle(&mut measured, was, file, Texts::Measured, budget, 0);
+    // An instance saved shorter than its text needs (one swapped or retyped elsewhere) grows with it.
+    if length(&measured, len) > (to + 1.5).max(length(&without, len) + 1e-6) {
+        *l = measured;
+        return true;
+    }
     settle(l, was, file, Texts::Known(&text, left), budget, 0);
+    false
 }

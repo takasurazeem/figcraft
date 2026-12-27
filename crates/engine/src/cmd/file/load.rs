@@ -261,6 +261,7 @@ fn reflow_overridden_text(doc: &mut Document) {
     let mut swapped: Vec<(usize, NodeId)> = swapped.into_iter().map(|id| (doc.ancestors(id).len(), id)).collect();
     swapped.sort_by_key(|r| std::cmp::Reverse(r.0));
     let m = crate::measure::TextMeasure;
+    let saved: Vec<(NodeId, figcraft_doc::geom::Affine)> = doc.nodes().map(|n| (n.id, n.transform)).collect();
     // A text as wide as its letters that fills its stack's height: the layout keeps the height.
     let filling: Vec<NodeId> = doc.nodes().filter(|n| fills_height(doc, n)).map(|n| n.id).collect();
     let grows = |doc: &mut Document, id: NodeId, mode| {
@@ -268,6 +269,18 @@ fn reflow_overridden_text(doc: &mut Document) {
             t.auto_resize = mode;
         }
     };
+    // An instance no stack lays out keeps the size its file saved for it, whatever texts in the instances in it take up.
+    let mut kept = std::collections::BTreeMap::new();
+    for id in &changed {
+        let up = doc.ancestors(*id);
+        let mut instances = up.iter().enumerate().filter(|(_, i)| doc.node(**i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. })));
+        if let (Some(_), Some((at, outer))) = (instances.next(), instances.next_back())
+            && up.get(at + 1).and_then(|p| doc.node(*p)).is_some_and(|p| p.layout.is_none())
+            && let Some(outer) = doc.node(*outer)
+        {
+            kept.insert(outer.id, (outer.width, outer.height));
+        }
+    }
     // Stacks at another size than their main's (instances, and those inside that these stretched):
     // laid out at their size, innermost first.
     let mut resized: Vec<(usize, NodeId)> = doc
@@ -289,9 +302,10 @@ fn reflow_overridden_text(doc: &mut Document) {
     for (_, id) in resized {
         figcraft_layout::layout_frame(doc, id, &m);
     }
+    let mut empty = Vec::new();
     for (_, id) in swapped {
         if other_component(doc, id) {
-            layout_inside(doc, id, &m);
+            layout_inside(doc, id, &m, &mut empty);
         }
         layout_instance(doc, id, &m);
     }
@@ -302,9 +316,15 @@ fn reflow_overridden_text(doc: &mut Document) {
         if fills {
             grows(doc, id, figcraft_doc::TextAutoResize::WidthAndHeight);
         }
-        // The instance the text is in keeps the size its file saved for it; one inside another has none.
-        let instances = doc.ancestors(id).iter().filter(|i| doc.node(**i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).count();
+        // The instance the text is in keeps the size its file saved for it; one inside another has none
+        // where a stack around the outer one lays it out.
+        let up = doc.ancestors(id);
+        let is_instance = |i: &NodeId| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }));
+        let instances = up.iter().filter(|i| is_instance(i)).count();
+        let around = up.iter().rposition(is_instance).and_then(|i| up.get(i + 1));
+        let stacked = around.and_then(|p| doc.node(*p)).is_some_and(|p| p.layout.is_some());
         if instances > 1
+            && stacked
             && let Some((n, b)) = doc.node(id).and_then(|n| Some((n, letters_box(n)?)))
         {
             shapes.push((id, b, figcraft_text::auto_size(n).unwrap_or((n.width, n.height))));
@@ -341,6 +361,28 @@ fn reflow_overridden_text(doc: &mut Document) {
             n.transform *= figcraft_doc::geom::Affine::translate((-b.x0, -b.y0));
         }
     }
+    for (id, size) in kept {
+        if let Some(n) = doc.node_mut(id) {
+            (n.width, n.height) = size;
+        }
+    }
+    // What the layouts moved by no more than places are rounded to stays where the file has it.
+    const ROUNDING: f64 = 2e-3;
+    for (id, was) in saved {
+        if let Some(n) = doc.node_mut(id) {
+            let moved = n.transform.as_coeffs().iter().zip(was.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            if moved > 0.0 && moved < ROUNDING {
+                n.transform = was;
+            }
+        }
+    }
+    // An empty stack is drawn as a hairline.
+    const HAIRLINE: f64 = 0.1;
+    for id in empty {
+        if let Some(n) = doc.node_mut(id) {
+            (n.width, n.height) = (n.width.max(HAIRLINE), n.height.max(HAIRLINE));
+        }
+    }
 }
 
 /// Whether `n` is an auto-width text that takes the height of the stack it is in.
@@ -366,8 +408,8 @@ fn other_component(doc: &Document, id: NodeId) -> bool {
 }
 
 /// Lay out the stacks in `id`, innermost first. A stack that hugs its items along its flow and has
-/// none left to show is a pixel long there.
-fn layout_inside(doc: &mut Document, id: NodeId, m: &dyn figcraft_layout::Measure) {
+/// none left to show takes no room there; those go to `empty`.
+fn layout_inside(doc: &mut Document, id: NodeId, m: &dyn figcraft_layout::Measure, empty: &mut Vec<NodeId>) {
     use figcraft_doc::{LayoutMode, Sizing};
     let mut inside = vec![id];
     let mut at = 0;
@@ -384,10 +426,11 @@ fn layout_inside(doc: &mut Document, id: NodeId, m: &dyn figcraft_layout::Measur
             figcraft_layout::layout_frame(doc, id, m);
         } else if let Some(n) = doc.node_mut(id) {
             match mode {
-                LayoutMode::Horizontal if hugs_w => n.width = 1.0,
-                LayoutMode::Vertical if hugs_h => n.height = 1.0,
-                _ => {}
+                LayoutMode::Horizontal if hugs_w => n.width = 0.0,
+                LayoutMode::Vertical if hugs_h => n.height = 0.0,
+                _ => continue,
             }
+            empty.push(id);
         }
     }
 }

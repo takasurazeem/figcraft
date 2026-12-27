@@ -78,6 +78,10 @@ mod mac {
 
     type Fonts = HashMap<(u32, Coords), Option<CGFont>>;
 
+    /// The system puts a baseline up to a thousandth of a pixel below a whole one on that; files hold places in
+    /// thousandths, and sums of them end a hair past it.
+    const NOISE: f64 = 1e-8;
+
     /// The most fonts kept open.
     const MAX_FONTS: usize = 256;
 
@@ -171,7 +175,7 @@ mod mac {
             }
             if let Some(run) = runs.last_mut() {
                 run.2.push(gid);
-                run.3.push(CGPoint::new(at.x, if turned { -at.y } else { height as f64 - at.y }));
+                run.3.push(CGPoint::new(at.x, if turned { -at.y } else { height as f64 - (at.y - NOISE) }));
             }
         }
         let mut ctx = CGContext::create_bitmap_context(None, width, height, 8, width, &CGColorSpace::create_device_gray(), kCGImageAlphaNone);

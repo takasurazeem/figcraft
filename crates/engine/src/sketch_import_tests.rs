@@ -1223,9 +1223,16 @@ fn sketch_stacks_close_up_over_an_item_hidden_further_in() {
 }
 
 /// A combined shape that is one text, in a row two instances deep: when an override changes the text,
-/// the row has room for what its letters cover, not for the text's line.
+/// the row has room for what its letters cover, not for the text's line, where a stack lays the outer
+/// instance out. Elsewhere that keeps the size its file saved, and the shape its line's.
 #[test]
 fn sketch_shapes_of_one_text_are_as_large_as_their_letters() {
+    for stacked in [true, false] {
+        shape_of_one_text(stacked);
+    }
+}
+
+fn shape_of_one_text(stacked: bool) {
     let run =
         json!({"location": 0, "length": 1, "attributes": {"MSAttributedStringFontAttribute": {"attributes": {"name": "Helvetica", "size": 24}}}});
     let text = shape("text", "Text", [0.0, 0.0, 16.0, 28.0], json!({"attributedString": {"string": "H", "attributes": [run]}}));
@@ -1239,12 +1246,20 @@ fn sketch_shapes_of_one_text_are_as_large_as_their_letters() {
     let say = json!([{"_class": "overrideValue", "overrideName": "Inner/Text_stringValue", "value": "HHH"}]);
     let mut long = shape("symbolInstance", "Long", [0.0, 200.0, 60.0, 28.0], json!({"symbolID": "B", "overrideValues": say}));
     (long["horizontalSizing"], long["verticalSizing"]) = (json!(1), json!(1));
+    if stacked {
+        long = row("group", "Around", [0.0, 200.0, 60.0, 28.0], json!({"layers": [long]}));
+        long["layers"][0]["frame"]["y"] = json!(0.0);
+    }
     let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("2026.3.1", &[("A", "Page")], &[chip, bar, long]));
     let mut s = Session::new();
     s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
     let doc = s.doc().unwrap();
     let long = doc.nodes().find(|n| n.name == "Long").unwrap().id;
     let inside = |name: &str| doc.subtree(long).into_iter().find(|id| doc.node(*id).is_some_and(|n| n.name == name)).unwrap();
+    if !stacked {
+        assert_eq!(doc.node(long).unwrap().width, 60.0);
+        return;
+    }
     let icon = doc.node(inside("Icon")).unwrap();
     let NodeKind::Text(t) = &icon.kind else { panic!("not a text") };
     assert_eq!(t.characters, "HHH");

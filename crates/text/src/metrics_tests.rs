@@ -463,3 +463,23 @@ fn signs_of_system_text_come_from_one_font() {
     let families: Vec<&str> = l.glyphs.iter().map(|g| g.face.family.as_str()).collect();
     assert_eq!(families, [f.family.as_str(), "Lucida Grande", f.family.as_str()]);
 }
+
+/// A tab goes to the next of the system's stops, 28 pixels apart from the start of its line whatever the text's size
+/// and alignment; past the twelfth it starts a line.
+#[test]
+fn tabs_go_to_the_systems_stops() {
+    let Some(f) = face() else { return };
+    let starts = |characters: &str, size: f64, align| {
+        let mut t = text(characters, &f, size);
+        (t.system_text, t.auto_resize, t.align_h) = (true, TextAutoResize::Height, align);
+        let l = layout(&t, Some(500.0), None);
+        let last = l.glyphs.last().map_or(0.0, |g| g.x);
+        ((last - l.lines.last().map_or(0.0, |l| l.x)).round(), l.lines.len())
+    };
+    use figcraft_doc::TextAlignH::{Left, Right};
+    assert_eq!(starts("i\ti", 12.0, Left), (28.0, 1));
+    assert_eq!(starts("i\ti", 24.0, Right), (28.0, 1));
+    assert_eq!(starts("\t\ti", 24.0, Left), (56.0, 1));
+    assert_eq!(starts(&format!("{}i", "\t".repeat(12)), 12.0, Left), (336.0, 1));
+    assert_eq!(starts(&format!("{}i", "\t".repeat(13)), 12.0, Left), (28.0, 2));
+}

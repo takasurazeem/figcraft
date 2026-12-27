@@ -177,7 +177,7 @@ pub(crate) fn component(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, ro
 /// A symbol instance as an INSTANCE node holding its master's layers with its overrides, or an
 /// empty frame when its master isn't in the file.
 pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: bool) -> Option<Value> {
-    let (w, h) = size(l);
+    let (mut w, mut h) = size(l);
     let world = parent * local(l, w, h);
     let sid = str_field(l, "symbolID").unwrap_or("");
     let cost = cx.symbols.weights.get(sid).copied().unwrap_or(0);
@@ -197,7 +197,7 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         cx.warn(format!("symbol {name} contains itself; the inner copy was left out"));
         return None;
     }
-    let overrides = overrides(l);
+    let overrides = overrides(l, &m);
     // An override of the style of the instance itself, or of a colour in it, is one of its master's: handed on by the instance
     // around it, or its own by its id.
     let id = str_field(l, "do_objectID").unwrap_or("");
@@ -285,7 +285,7 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
         copy["frame"] = was.get("frame").cloned().unwrap_or_default();
         let k = scale.unwrap_or(1.0);
         let mut budget = left;
-        super::smart::lay_out(&mut copy, was, (w / k, h / k), (&cx.shared, &cx.symbols), &mut budget);
+        let grew = super::smart::lay_out(&mut copy, was, (w / k, h / k), (&cx.shared, &cx.symbols), &mut budget);
         used += left - budget;
         let grown = (size(&copy).0 - size(was).0, size(&copy).1 - size(was).1);
         copy["frame"] = own.1.unwrap_or_default();
@@ -293,6 +293,11 @@ pub(crate) fn instance(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, roo
             if by != 0.0 {
                 copy["frame"][k] = json!(len + by * scale.unwrap_or(1.0));
             }
+        }
+        if grew {
+            let (cw, ch) = size(&copy);
+            (w, h) = (w.max(cw), h.max(ch));
+            node.insert("size".into(), json!({"x": w, "y": h}));
         }
     }
     cx.spend(used);
@@ -407,13 +412,24 @@ fn resize_axis(pos: f64, size: f64, old: f64, new: f64, (start, fixed, end): (bo
     (if p.is_finite() { p } else { pos }, if s.is_finite() { s.max(0.0) } else { size })
 }
 
-/// An instance's overrides by name (`<path>_<property>` → value).
-pub(super) fn overrides(l: &Value) -> BTreeMap<String, Value> {
+/// An instance's overrides by name (`<path>_<property>` → value), without those its symbol `master` has turned off:
+/// they stay in the file and do nothing.
+pub(super) fn overrides(l: &Value, master: &Value) -> BTreeMap<String, Value> {
+    let off: std::collections::BTreeSet<&str> = master
+        .get("overrideProperties")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| bool_field(p, "canOverride") == Some(false))
+        .filter_map(|p| str_field(p, "overrideName"))
+        .collect();
     l.get("overrideValues")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
+        .filter(|o| str_field(o, "overrideName").is_none_or(|n| !off.contains(n)))
         .take(MAX_OVERRIDES)
         .filter_map(|o| Some((str_field(o, "overrideName")?.to_string(), o.get("value")?.clone())))
         .collect()

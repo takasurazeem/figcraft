@@ -178,7 +178,9 @@ fn aligned(n: &Node, t: &figcraft_doc::TextData, l: &TextLayout) -> f64 {
 /// the others.
 fn exactly(t: &figcraft_doc::TextData, line: &Line, dy: f64) -> Option<f64> {
     // A line of a set height is as tall as it says, however small its box.
-    let centred = t.align_v == TextAlignV::Middle && (dy > 0.0 || dy < 0.0 && !line.fixed);
+    // Neither does one as tall as its box where the box goes by the text.
+    let boxed = matches!(t.auto_resize, TextAutoResize::None | TextAutoResize::Truncate);
+    let centred = t.align_v == TextAlignV::Middle && (dy > 0.0 || (dy < 0.0 || boxed) && !line.fixed);
     t.system_text.then_some(())?;
     // Trimmed to its capitals, a line has them in its middle already.
     let trimmed = t.leading_trim == figcraft_doc::LeadingTrim::CapHeight;
