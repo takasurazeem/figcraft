@@ -1,0 +1,91 @@
+name: Fork checks
+
+# Lints and tests of this fork's `macos-drawing` branch on GitHub's standard runners: Linux, Windows and macOS. The
+# project's own gate (ci.yml) runs for its main branch and pull requests only. Reads the repository, writes and uploads
+# nothing, and has no secrets.
+on:
+  push:
+    branches: [macos-drawing]
+
+permissions:
+  contents: read
+
+# A newer push cancels the older run.
+concurrency:
+  group: fork-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # Smaller builds: the runners have little disk space. Panics keep their file and line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  check:
+    name: ${{ matrix.task }} (${{ matrix.os }})
+    if: github.repository == 'takasurazeem/figcraft'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-26]
+        task: [lint, test]
+    defaults:
+      run:
+        shell: bash
+        working-directory: figcraft
+    steps:
+      - name: Long paths
+        if: runner.os == 'Windows'
+        working-directory: .
+        run: git config --global core.longpaths true
+
+      - name: Check out the fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: figcraft
+          persist-credentials: false
+
+      # The fonts the project's gate builds with, next to the repository as .cargo/config.toml expects them (the same
+      # commit as in ci.yml).
+      - name: Check out the bundled fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 24784f1552471dad877558495d2f3acfc50430c5
+          path: craft-fonts
+          persist-credentials: false
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc -vV
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: figcraft
+          key: ${{ matrix.task }}
+          cache-on-failure: true
+
+      - name: Clippy
+        if: matrix.task == 'lint'
+        run: cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
+
+      - name: Tests
+        if: matrix.task == 'test'
+        env:
+          CRAFT_FONTS_REQUIRED: "1"
+        run: cargo test --workspace --lib --bins --tests --no-fail-fast --locked
