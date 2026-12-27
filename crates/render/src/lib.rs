@@ -970,6 +970,8 @@ mod system_edge_tests;
 #[cfg(test)]
 mod system_layer_tests;
 #[cfg(test)]
+mod system_mask_tests;
+#[cfg(test)]
 mod system_shadow_tests;
 #[cfg(test)]
 mod system_text_tests;

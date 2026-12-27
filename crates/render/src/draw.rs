@@ -1790,6 +1790,15 @@ fn inner_shadows_blend(doc: &Document, n: &Node) -> bool {
     n.effects.iter().any(own) && backdrop::has_effects(n) && doc.system_drawing(n.id)
 }
 
+/// Whether `n` has a blend mode of its own, or lets one of what it paints reach what lies under it.
+fn blends_below(doc: &Document, n: &Node) -> bool {
+    match n.blend {
+        BlendMode::Normal => false,
+        BlendMode::PassThrough => content_blends(doc, n),
+        _ => true,
+    }
+}
+
 /// Whether one of `n`'s own paints (fills, strokes, region and text fills) has a blend mode of its own.
 fn paints_blend(n: &Node) -> bool {
     let own = |p: &Paint| p.visible && !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough);
@@ -2584,6 +2593,8 @@ fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: 
         let (n, m) = (nodes.get(at).copied().flatten()?, nodes.get(at + 1).copied().flatten()?);
         (!top_first && is_drawn_mask(ctx, n, m)).then_some(n)
     };
+    // A layer left for the mask above it to draw.
+    let mut left = None;
     for run in Document::paint_runs_of(&nodes, top_first) {
         let (Some(&c), Some(Some(cn))) = (kids.get(run.start), nodes.get(run.start)) else { continue };
         if cn.is_mask && cn.visible {
@@ -2594,10 +2605,12 @@ fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: 
                 draw_layer(ctx, pix, cn, xf, depth + 1);
             }
             // Everything above the mask (until the next mask) is clipped by its alpha.
-            let filled = run.start.checked_sub(1).and_then(look);
-            draw_masked(ctx, pix, (c, kids.get(run.start + 1..run.end).unwrap_or(&[])), filled, xf, depth, once);
-        } else if look(run.start).is_none() {
-            draw_layer(ctx, pix, cn, xf, depth + 1);
+            draw_masked(ctx, pix, (c, kids.get(run.start + 1..run.end).unwrap_or(&[])), left.take(), xf, depth, once);
+        } else {
+            left = look(run.start);
+            if left.is_none() {
+                draw_layer(ctx, pix, cn, xf, depth + 1);
+            }
         }
     }
 }
@@ -2677,7 +2690,11 @@ fn is_drawn_mask(ctx: &Ctx, n: &Node, m: &Node) -> bool {
         && masks
         && n.visible
         && !n.is_mask
+        && !ctx.skip.contains(&n.id)
         && filled(n)
+        // What a mask holds past its box masks too.
+        && m.children.is_empty()
+        && region_painted(n).is_none()
         && (n.transform, n.width, n.height) == (m.transform, m.width, m.height)
         && n.corners == m.corners
         && n.kind == m.kind
@@ -2703,7 +2720,7 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeI
         None => Pixmap::new(w, h),
     };
     let Some(mask_px) = mask_px else { return };
-    if ctx.system_edges && !shown && !ctx.casting && m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Vector) {
+    if ctx.system_edges && !ctx.casting && m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Vector && !m.show_mask) {
         // The system's graphics clip by an outline, each layer drawn inside on its own: one paint by what is left
         // of its cover, anything more (a group, a layer with shadows) as it comes out whole.
         let whole = Mask::from_pixmap(mask_px.as_ref(), MaskType::Alpha);
@@ -2734,6 +2751,14 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeI
                 let under = Under { clip: Some(&inside), replaces: true, ..Under::new(pix, (ax, ay), ctx.under) };
                 draw_layer(&Ctx { under: Some(&under), cut: Some(&cut), ..*ctx }, &mut layer, c, axf, depth + 1);
                 backdrop::replace(pix, (ax, ay), &layer, Some((&inside, (0, 0))));
+                continue;
+            }
+            // One that blends with what lies under it is drawn onto that, which it takes the place of through the mask.
+            if blends_below(ctx.doc, c) {
+                let Some(mut layer) = pix.clone_rect(area) else { return };
+                let under = Under { clip: Some(&whole), replaces: true, ..Under::new(pix, (ax, ay), ctx.under) };
+                draw_layer(&Ctx { under: Some(&under), cut: None, ..*ctx }, &mut layer, c, axf, depth + 1);
+                backdrop::replace(pix, (ax, ay), &layer, Some((&whole, (0, 0))));
                 continue;
             }
             let Some(mut layer) = Pixmap::new(w, h) else { return };
