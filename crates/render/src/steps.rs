@@ -45,20 +45,37 @@ impl<'a> Cut<'a> {
     /// What `edges` cover, whose top-left lies at `at` on the surface over `under`, cut by the clip: for a step
     /// that is drawn by its cover alone.
     pub fn through(&self, edges: &mut Mask, at: (i32, i32), under: Option<&Under>) {
+        let size = (edges.width(), edges.height());
+        self.crossed(size, at, under, |i, k| {
+            if let Some(v) = edges.data_mut().get_mut(i) {
+                // Not to the nearest: the system leaves out what isn't a whole level.
+                *v = (u32::from(*v) * k / 255) as u8;
+            }
+        });
+    }
+
+    /// The picture `src`, whose top-left lies at `at` on the surface over `under`, cut by the clip: for a step whose
+    /// blend doesn't go on past white or black, which the clip's edge comes before.
+    pub fn through_picture(&self, src: &mut Pixmap, at: (i32, i32), under: Option<&Under>) {
+        let size = (src.width(), src.height());
+        self.crossed(size, at, under, |i, k| {
+            if let Some(px) = src.data_mut().as_chunks_mut::<4>().0.get_mut(i) {
+                *px = px.map(|v| ((u32::from(v) * k + 127) / 255) as u8);
+            }
+        });
+    }
+
+    /// Tells `each` the pixels the clip's edge crosses of a `w` × `h` picture whose top-left lies at `at` on the surface
+    /// over `under`, and how much of each is inside.
+    fn crossed(&self, (w, h): (u32, u32), at: (i32, i32), under: Option<&Under>, mut each: impl FnMut(usize, u32)) {
         let (ox, oy) = origin(under);
-        let (w, h) = (i64::from(edges.width()), i64::from(edges.height()));
+        let (w, h) = (i64::from(w), i64::from(h));
         for cut in std::iter::successors(Some(self), |c| c.above) {
             let (dx, dy) = (cut.at.0 - ox - at.0, cut.at.1 - oy - at.1);
             for (x, y, k) in &cut.edge {
                 let (x, y) = (i64::from(x + dx), i64::from(y + dy));
-                if x >= 0
-                    && y >= 0
-                    && x < w
-                    && y < h
-                    && let Some(v) = edges.data_mut().get_mut((y * w + x) as usize)
-                {
-                    // Not to the nearest: the system leaves out what isn't a whole level.
-                    *v = (u32::from(*v) * u32::from(*k) / 255) as u8;
+                if x >= 0 && y >= 0 && x < w && y < h {
+                    each((y * w + x) as usize, u32::from(*k));
                 }
             }
         }

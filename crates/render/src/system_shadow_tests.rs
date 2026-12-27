@@ -338,3 +338,52 @@ fn an_instance_without_fills_is_cut_once() {
     let side = pix.pixel(10, 25).unwrap().alpha();
     assert!(side.abs_diff(128) <= 2 && pix.pixel(12, 25).unwrap().alpha() == 255, "{side}");
 }
+
+/// How dark the first and the last row are of a white frame that clips, from `top`, `tall` pixels high, with a sharp black inner shadow
+/// a pixel further down.
+fn sharp_rows(top: f64, tall: f64) -> [f64; 2] {
+    let mut d = Document::new("sharp");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let id = d.create(page, NodeKind::Frame, "Box", 4.0, top, 20.0, tall).unwrap();
+    let n = d.get_mut(id).unwrap();
+    (n.fills, n.clip) = (vec![Paint::solid(Color::WHITE)], true);
+    let s = Shadow { color: Color::BLACK, offset: (0.0, 1.0), radius: 0.0, spread: 0.0, ..Shadow::default() };
+    n.effects = vec![Effect { kind: EffectKind::InnerShadow(s), visible: true }];
+    let opts = Options { background: Some(Color::WHITE), ..Default::default() };
+    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 30, height: 40 }, &opts).unwrap();
+    let at = |y: f64| 1.0 - f64::from(pix.pixel(14, y as u32).unwrap().red()) / 255.0;
+    [at(top.floor()), at((top + tall).ceil() - 1.0)]
+}
+
+/// It lies where only one of the box and its copy a pixel further down does: at both ends of one that starts within a
+/// pixel, and at the first alone of one that only ends within one.
+#[test]
+fn a_sharp_inner_shadow_shows_at_both_ends() {
+    for (top, tall, want) in [(4.0, 20.0, [1.0, 0.0]), (4.25, 20.0, [0.5625, 0.1875]), (4.0, 20.5, [1.0, 0.0])] {
+        let got = sharp_rows(top, tall);
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01), "{top}, {tall}: {got:?}, not {want:?}");
+    }
+}
+
+/// A group's shadow shows through what the group holds.
+#[test]
+fn a_groups_shadow_shows_through_it() {
+    let mut d = Document::new("group");
+    let page = d.first_page().unwrap();
+    if let NodeKind::Page { system_drawing, .. } = &mut d.get_mut(page).unwrap().kind {
+        *system_drawing = true;
+    }
+    let group = d.create(page, NodeKind::Group, "Group", 4.0, 4.0, 20.0, 20.0).unwrap();
+    let s = Shadow { color: Color::BLACK, offset: (0.0, 0.0), radius: 0.0, spread: 0.0, ..Shadow::default() };
+    d.get_mut(group).unwrap().effects = vec![Effect { kind: EffectKind::DropShadow(s), visible: true }];
+    let id = d.create(group, NodeKind::Rectangle, "Box", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(id).unwrap().fills = vec![Paint { opacity: 0.4, ..Paint::solid(Color::WHITE) }];
+    let opts = Options { background: Some(Color::WHITE), ..Default::default() };
+    let pix = render_view(&d, page, &View { origin: (0.0, 0.0), scale: 1.0, width: 30, height: 30 }, &opts).unwrap();
+    let got = 1.0 - f64::from(pix.pixel(14, 14).unwrap().red()) / 255.0;
+    // A shadow of 0.4 under white of 0.4.
+    assert!((got - 0.24).abs() < 0.01, "{got}");
+}

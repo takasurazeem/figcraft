@@ -168,3 +168,15 @@ fn a_blur_takes_in_what_a_clip_shows() {
     assert_eq!(across(true), 255);
     assert!(across(false) < 200, "{}", across(false));
 }
+
+/// What adds up to more than white takes the clip's share before it does, not after.
+#[test]
+fn a_clip_cuts_what_adds_up_first() {
+    let got = at_the_side(true, |d, f| {
+        black(d, f);
+        let id = d.create(f, NodeKind::Rectangle, "Light", -4.0, 0.0, 28.0, 16.0).unwrap();
+        d.get_mut(id).unwrap().fills = vec![Paint { blend: figcraft_color::BlendMode::PlusLighter, opacity: 0.7, ..Paint::solid(Color::WHITE) }];
+    });
+    // Half white under half of 0.7: 0.85. White cut after that would leave 0.75.
+    assert!((got - 0.85).abs() < 0.01, "{got}");
+}

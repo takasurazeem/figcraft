@@ -341,7 +341,7 @@ fn half_covered(system: bool, fills: &[Paint], effects: &[Shadow], child: bool) 
 }
 
 /// The system's graphics cut each inner shadow and fill by the outline on its own, so two that cover
-/// all of a shape leave a quarter of a half covered pixel. With a plain fill they are one surface,
+/// all of a shape, half of a half covered pixel each, leave nine sixteenths of that. With a plain fill they are one surface,
 /// also with one at 0% that holds layers.
 #[test]
 fn the_system_cuts_paints_apart_without_a_plain_fill() {
@@ -351,8 +351,8 @@ fn the_system_cuts_paints_apart_without_a_plain_fill() {
     let plus = Paint { blend: BlendMode::Multiply, ..Paint::solid(Color::BLACK) };
     let plain = Paint::solid(Color::BLACK);
     for (fills, shadows, child, system, other) in [
-        (vec![], &two[..], false, 0.75, 0.5),
-        (vec![plus.clone(), plain.clone()], &two[..1], false, 0.875, 0.5),
+        (vec![], &two[..], false, 0.4375, 0.5),
+        (vec![plus.clone(), plain.clone()], &two[..1], false, 0.8125, 0.5),
         (vec![plain], &two[..], false, 0.5, 0.5),
         (vec![clear], &[], true, 0.5, 0.5),
     ] {

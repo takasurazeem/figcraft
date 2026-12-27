@@ -43,7 +43,7 @@ pub struct EffectFrame<'a> {
     /// To the level, as the system's graphics export it, not for the canvas.
     pub exact: bool,
     /// What lies under the layer at half the size, for a wide background blur.
-    pub half: Option<&'a crate::system_backdrop::Half>,
+    pub smaller: Option<&'a crate::system_backdrop::Smaller>,
 }
 
 /// One isolated surface of a render, and how it will be composited onto the surface below.
@@ -270,7 +270,7 @@ pub fn pad(n: &Node, scale: f64) -> u32 {
 /// from `back`: its backdrop around the layer, `pad` pixels more each way. `shape` maps through
 /// `xf` (local → layer pixels) at `scale` device pixels per unit. `None` when nothing shows.
 pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, half } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, smaller } = frame;
     let pad_i = i32::try_from(pad).ok()?;
     let mut out: Option<Pixmap> = None;
     let mut cov: Option<Pixmap> = None;
@@ -280,10 +280,10 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 let sigma = blur.sanitized().radius / 2.0 * scale;
                 let colour = blur.sanitized().saturation as f32;
                 let rich = move |px| if (colour - 1.0).abs() < 1e-3 { px } else { fx::saturated(px, colour, fx::REC_709) };
-                if let Some(half) = half.filter(|_| !blur.is_progressive() && sigma >= system_backdrop::HALVED_FROM) {
-                    let mut soft = system_backdrop::Half { pix: half.pix.clone(), at: half.at };
-                    system_backdrop::soften_half(&mut soft.pix, sigma / 2.0, rich);
-                    let mut l = system_backdrop::doubled(&soft, (w, h))?;
+                if let Some(small) = smaller.filter(|_| !blur.is_progressive() && system_backdrop::shrinks(sigma).is_some()) {
+                    let mut soft = system_backdrop::Smaller { pix: small.pix.clone(), ..*small };
+                    system_backdrop::soften_smaller(&mut soft.pix, sigma / f64::from(small.by), rich);
+                    let mut l = system_backdrop::enlarged(&soft, (w, h))?;
                     if !uncut {
                         fx::mask_by(&mut l, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h, true)?, false);
                     }
@@ -331,10 +331,13 @@ fn on_top(out: &mut Option<Pixmap>, layer: Pixmap) {
     }
 }
 
-/// Whether `n` has a background blur wide enough at `scale` to work at half the size where the system draws it.
-pub(crate) fn blurs_at_half(n: &Node, scale: f64) -> bool {
-    n.effects.iter().any(|e| {
-        e.visible && matches!(&e.kind, EffectKind::BackgroundBlur(b) if !b.is_progressive() && b.sanitized().radius / 2.0 * scale >= system_backdrop::HALVED_FROM)
+/// How many times as large the pixels are that a background blur of `n` works on at `scale` where the system draws it, if
+/// they are: twice at most behind a text.
+pub(crate) fn blurs_smaller(n: &Node, scale: f64) -> Option<u8> {
+    let most = if matches!(n.kind, NodeKind::Text(_)) { 2 } else { 4 };
+    n.effects.iter().filter(|e| e.visible).find_map(|e| match &e.kind {
+        EffectKind::BackgroundBlur(b) if !b.is_progressive() => system_backdrop::shrinks(b.sanitized().radius / 2.0 * scale).map(|by| by.min(most)),
+        _ => None,
     })
 }
 
@@ -438,7 +441,7 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
             uncut: false,
             seen: doc.system_drawing(id).then(|| seen(self::seen(&shape, xf))),
             exact: doc.system_drawing(id),
-            half: None,
+            smaller: None,
         },
     )
 }

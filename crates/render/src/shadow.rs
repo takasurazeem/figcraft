@@ -335,6 +335,8 @@ pub struct Caster<'a> {
     pub(crate) on: Option<Image>,
     /// It is drawn again at half the size ([`crate::system_backdrop`]).
     pub(crate) half: bool,
+    /// It is a group on a page the system draws: what it holds lies over its shadows, which show through it.
+    group: bool,
 }
 
 fn drop_shadows(n: &Node) -> impl Iterator<Item = &Shadow> {
@@ -387,6 +389,7 @@ impl<'a> Caster<'a> {
             translucent,
             unfilled: system && unfilled(n),
             blends: blends_alone(n),
+            group: system && matches!(n.kind, NodeKind::Group),
             system,
             on: None,
             half: false,
@@ -476,7 +479,7 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     };
     cut_and_tint(&mut sh, s, shade(s, c.scale, system, Shade::Drop), !c.blends, |sh| {
         match (&shown, if s.from_outline { &c.solid_cover } else { &c.cover }) {
-            _ if s.show_behind => {}
+            _ if s.show_behind || c.group => {}
             (Some(shown), _) => fx::mask_by(sh, shown, false),
             (_, Some(cover)) => fx::hide_behind(sh, cover, c.layer, c.opacity),
             _ => fx::mask_by(sh, c.layer, true),
@@ -525,6 +528,9 @@ fn inner_shadow_cut(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
     if !(dx.is_finite() && dy.is_finite()) {
         return None;
     }
+    if system.drawing && system.framed && s.radius * scale == 0.0 && spread == 0.0 {
+        return sharp_inner(shape, (w, h), xf, scale, system, s, edge);
+    }
     // A buffer padded by the shadow's reach, with the shape drawn at its offset: everything outside
     // the shape casts shadow inwards, from every edge. The shape itself (not the layer's box)
     // decides what is outside: the layer can be cropped (to a render band or the view) where the
@@ -546,6 +552,40 @@ fn inner_shadow_cut(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
         if system.framed { area } else { area.inflate(-HAIR, -HAIR).expand() }
     });
     inner_from(big, pad, (w, h), scale, system, s, frame, edge)
+}
+
+/// An inner shadow without a blur or a spread in a frame that clips, as the system draws it: what lies in only one of the shape's box and the shape
+/// at the shadow's offset, the box as large as whole pixels are. So one a pixel down shows at both ends of a shape that
+/// starts within a pixel, not of one that only ends within one. Where the
+/// offset isn't in whole pixels the box is half a pixel larger all round, no more than to whole pixels.
+fn sharp_inner(shape: &Outline, (w, h): (u32, u32), xf: Affine, scale: f64, system: System, s: &Shadow, edge: Option<&Pixmap>) -> Option<Pixmap> {
+    let by = (s.offset.0 * scale, s.offset.1 * scale);
+    let whole = (by.0 - by.0.round()).abs().max((by.1 - by.1.round()).abs()) < 1e-6;
+    let own = figcraft_geom::transform_rect_bbox(xf, Shape::bounding_box(&shape.0));
+    let up = |v: f64| (v - 1e-3).ceil().max(0.0);
+    let own = Rect::from_origin_size(own.origin(), (up(own.width()), up(own.height())));
+    let area = if whole { own } else { own.inflate(0.5, 0.5).intersect(own.expand()) };
+    let cover = |path: BezPath, rule: FillRule| cast_alpha(&[(path, rule)], 0.0, Affine::IDENTITY, w, h, system, false);
+    let moved = Affine::translate(by) * xf * shape.0.clone();
+    let one = moved.elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count() == 1;
+    let mut out = if one {
+        // One fill of both outlines.
+        let mut both = area.to_path(0.1);
+        both.extend(moved.elements().iter().copied());
+        cover(both, FillRule::EvenOdd)?
+    } else {
+        let (mut out, inner) = (cover(area.to_path(0.1), FillRule::Winding)?, cover(moved, shape.1)?);
+        for (a, b) in out.data_mut().iter_mut().zip(inner.data()) {
+            *a = a.abs_diff(*b);
+        }
+        out
+    };
+    cut_and_tint(&mut out, s, shade(s, scale, system, Shade::Inner), true, |out| {
+        if let Some(edge) = edge {
+            fx::mask_by(out, edge, false);
+        }
+    });
+    Some(out)
 }
 
 /// An inner shadow for a layer that isn't one outline (a group): cast inwards from everything

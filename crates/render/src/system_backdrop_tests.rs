@@ -5,7 +5,7 @@ use figcraft_color::{Color, Paint};
 use figcraft_doc::{Blur, Document, Effect, EffectKind, NodeId, NodeKind, Shadow};
 use tiny_skia::Pixmap;
 
-use crate::system_backdrop::{Half, doubled, soften};
+use crate::system_backdrop::{Smaller, enlarged, soften};
 
 fn document() -> (Document, NodeId) {
     let mut d = Document::new("backdrop");
@@ -76,7 +76,7 @@ fn a_ramp_loses_a_part_of_a_level() {
 /// Each pixel takes an eighth of the nearest beside it; next to a level that is a multiple of eight this turns round.
 #[test]
 fn a_picture_twice_as_large() {
-    let wide = |greys: &[u8]| reds(&doubled(&Half { pix: row(greys), at: (0, 0) }, (greys.len() as u32 * 2, 2)).unwrap(), 0);
+    let wide = |greys: &[u8]| reds(&enlarged(&Smaller { pix: row(greys), by: 2, at: (0, 0) }, (greys.len() as u32 * 2, 2)).unwrap(), 0);
     assert_eq!(wide(&[2, 64]), [2, 10, 56, 64]);
     assert_eq!(wide(&[195, 29]), [195, 174, 50, 29]);
     assert_eq!(wide(&[126, 126, 127, 127]), [126, 126, 126, 126, 127, 127, 127, 127]);
@@ -131,4 +131,41 @@ fn what_is_under_a_wide_blur_is_whole() {
     // The step from 30 to 200, three pixels in on its dark side.
     let soft = p.pixel(28, 30).unwrap().red();
     assert!((74..=79).contains(&soft), "{soft} under {tile:?}");
+}
+
+/// Four times as large, a pixel takes a quarter of the one it is next to, and a sixteenth of it past that.
+#[test]
+fn a_picture_four_times_as_large() {
+    let small = Smaller { pix: row(&[0, 255, 255, 0, 128]), by: 4, at: (0, 0) };
+    let large = reds(&enlarged(&small, (20, 2)).unwrap(), 0);
+    assert_eq!(large, [0, 0, 15, 63, 192, 240, 255, 255, 255, 255, 240, 192, 63, 15, 8, 32, 96, 120, 128, 128]);
+}
+
+/// The greys right of the middle of a white box `wide` pixels wide on black, blurred as widely as it is by `sigma`.
+fn at_the_end(wide: f64, sigma: f64, beside: bool) -> u8 {
+    let (mut d, page) = document();
+    let board = d.create(page, NodeKind::Frame, "Board", 0.0, 0.0, 80.0, 40.0).unwrap();
+    d.get_mut(board).unwrap().fills = grey(if beside { 255 } else { 0 });
+    if beside {
+        boxed(&mut d, board, (wide, 0.0, 20.0, 40.0), 0);
+    } else {
+        boxed(&mut d, board, (0.0, 0.0, wide, 40.0), 255);
+    }
+    blurred(&mut d, board, (0.0, 0.0, wide, 40.0), sigma);
+    crate::render_node(&d, board, 1.0).unwrap().pixel(wide as u32 - 1, 20).unwrap().red()
+}
+
+/// From a deviation of a hundred pixels the picture is a quarter of the size, and its last pixel takes in some of what lies past the box.
+#[test]
+fn the_widest_blurs_work_at_a_quarter() {
+    // On half the pixels one that is half white goes on past the end; on a quarter one that is an eighth white, or three.
+    let ends = [at_the_end(33.0, 99.0, false), at_the_end(33.0, 100.0, false), at_the_end(34.0, 100.0, false), at_the_end(36.0, 100.0, false)];
+    let near = |(got, want): (&u8, u8)| got.abs_diff(want) <= 2;
+    assert!(ends.iter().zip([190, 142, 174, 255]).all(near), "{ends:?}");
+}
+
+/// A layer that starts where the box ends isn't drawn again, though a larger pixel reaches over it.
+#[test]
+fn a_layer_beside_a_wide_blur_is_not_in_it() {
+    assert_eq!([at_the_end(33.0, 20.0, true), at_the_end(33.0, 100.0, true)], [255; 2]);
 }

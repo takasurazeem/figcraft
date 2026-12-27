@@ -116,8 +116,14 @@ impl Ctx<'_, '_> {
         crate::levels::fill(pix, at, cut.as_ref().unwrap_or(edges), color, tiny_skia::BlendMode::SourceOver);
     }
 
-    /// [`Ctx::composite`] as one step ([`Ctx::step`]).
+    /// [`Ctx::composite`] as one step ([`Ctx::step`]). Where the blend adds up or takes away no further than white or
+    /// black, the clips' edges take their share of the layer before that.
     fn lay(&self, dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: BlendMode) {
+        if let Some(clips) = self.cut.filter(|_| matches!(blend, BlendMode::PlusLighter | BlendMode::PlusDarker)) {
+            let mut cut = src.clone();
+            clips.through_picture(&mut cut, at, self.under);
+            return self.composite(dst, at, &cut, opacity, blend);
+        }
         self.step(dst, |dst| self.composite(dst, at, src, opacity, blend));
     }
 
@@ -1322,7 +1328,10 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let cast = n.without_ignored_spread();
     let n = cast.as_deref().unwrap_or(n);
     let id = n.id;
-    if depth > crate::MAX_EXPORT_DEPTH || ctx.until.is_some_and(|u| u.ends(id)) || ctx.skip.contains(&id) || draw_faded(ctx, pix, n, parent_xf, depth)
+    if depth > crate::MAX_EXPORT_DEPTH
+        || ctx.until.is_some_and(|u| u.ends(id) || u.leaves_out(ctx.doc, n))
+        || ctx.skip.contains(&id)
+        || draw_faded(ctx, pix, n, parent_xf, depth)
     {
         return;
     }
@@ -1903,26 +1912,30 @@ fn backdrop_layer(
     // The picture that is blurred ends with the image and with each frame round the layer that clips it; what glass shows
     // goes on past those frames.
     let glass = n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::Glass(_)));
-    let seen = ctx.system_drawing.then(|| {
-        let whole = backdrop::seen(sh, lxf).intersect(canvas());
-        if glass { whole } else { clips_round(ctx.doc, n, lxf).fold(whole, |seen, c| seen.intersect(c)) }
+    let whole = backdrop::seen(sh, lxf);
+    let room = ctx.system_drawing.then(|| {
+        let clips = || clips_round(ctx.doc, n, lxf).filter(|_| !glass);
+        let own = |c: &Rect| [c.x0 - whole.x0, c.y0 - whole.y0, c.x1 - whole.x1, c.y1 - whole.y1].iter().all(|d| d.abs() < 0.01);
+        let within = |far: bool| clips().filter(|c| !far || !own(c)).fold(canvas(), |room, c| room.intersect(c));
+        crate::system_backdrop::Room { whole, all: within(false), far: within(true) }
     });
-    let half = seen.filter(|_| backdrop::blurs_at_half(n, ctx.scale)).and_then(|seen| {
+    let seen = room.map(|room| whole.intersect(room.all));
+    let smaller = room.zip(backdrop::blurs_smaller(n, ctx.scale)).and_then(|(room, by)| {
         let on = Image::of(pix, ctx.under).at_pixel(at).at;
         let there = figcraft_geom::kurbo::Vec2::new(f64::from(on.0), f64::from(on.1));
-        let whole = backdrop::seen(sh, lxf);
-        let ends = (seen.x1 >= whole.x1 - 1e-6, seen.y1 >= whole.y1 - 1e-6);
-        let corner = backdrop::corner(sh, lxf);
-        let corner = (corner.0 + there.x, corner.1 + there.y);
+        let corner = (whole.x0 + there.x, whole.y0 + there.y);
         let export = ctx
             .export
             .filter(|e| crate::system_backdrop::drawn_there(ctx.doc, e, n.id, sh, corner) && !crate::system_backdrop::in_glass(ctx.doc, n.id));
-        let mut half = export.and_then(|_| crate::system_backdrop::beneath(ctx, n.id, corner, seen + there, ends))?;
-        half.at = (half.at.0 - i64::from(on.0), half.at.1 - i64::from(on.1));
-        Some(half)
+        let mut small = export.and_then(|_| crate::system_backdrop::beneath(ctx, n.id, room.moved(there), by))?;
+        small.at = (small.at.0 - i64::from(on.0), small.at.1 - i64::from(on.1));
+        Some(small)
     });
-    let (exact, half) = (ctx.system_edges, half.as_ref());
-    backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale, uncut, seen, exact, half })
+    let (exact, smaller) = (ctx.system_edges, smaller.as_ref());
+    backdrop::effects(
+        n,
+        backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale, uncut, seen, exact, smaller },
+    )
 }
 
 /// Node `n`'s layer blur, noise, texture and shader on its `layer`, in list order.
