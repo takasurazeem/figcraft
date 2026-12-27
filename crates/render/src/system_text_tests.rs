@@ -376,11 +376,11 @@ fn an_emoji_starts_on_a_whole_pixel() {
 }
 
 /// What of a text's letters lies past its box isn't drawn where its lines don't fit that, and none of them where they start
-/// more than the box's height above it. In a file its app saved, a pixel round the box shows too.
+/// more than the box's height above it. In a file its app saved, a pixel at either side of the box shows too.
 #[test]
 fn letters_past_their_box_are_cut() {
     use figcraft_color::{Color, Paint};
-    let rows = |height: f64, bottom: bool, ink: Option<[f64; 4]>| {
+    let drawn = |(width, height): (f64, f64), bottom: bool, ink: Option<[f64; 4]>| {
         let (mut d, p, id) = scene(40.0, 20.0, |n, t| {
             t.system_text = true;
             t.auto_resize = figcraft_doc::TextAutoResize::None;
@@ -394,15 +394,23 @@ fn letters_past_their_box_are_cut() {
             *system_drawing = true;
         }
         let n = d.get_mut(id).unwrap();
-        (n.width, n.height) = (60.0, height);
-        let pix = render_view(&d, p, &VIEW, &Options { lod: false, background: Some(Color::TRANSPARENT), ..Options::default() }).unwrap();
+        (n.width, n.height) = (width, height);
+        render_view(&d, p, &VIEW, &Options { lod: false, background: Some(Color::TRANSPARENT), ..Options::default() }).unwrap()
+    };
+    let rows = |height: f64, bottom: bool, ink: Option<[f64; 4]>| {
+        let pix = drawn((60.0, height), bottom, ink);
         let inked = |y: &u32| (0..100).any(|x| pix.pixel(x, *y).unwrap().alpha() > 0);
         ((0..100).find(inked), (0..100).rev().find(inked))
     };
     let (Some(top), Some(end)) = rows(60.0, false, None) else { return }; // No font.
     let half = f64::from(top - 20 + (end - top) / 2);
     assert_eq!(rows(half, false, None), (Some(top), Some(19 + half as u32)));
-    assert_eq!(rows(half, false, Some([0.0; 4])).1, Some(20 + half as u32));
+    assert_eq!(rows(half, false, Some([0.0; 4])).1, Some(19 + half as u32));
+    let last_column = |ink: Option<[f64; 4]>| {
+        let pix = drawn((10.0, 60.0), false, ink);
+        (0..100).rev().find(|x| (0..100).any(|y| pix.pixel(*x, y).unwrap().alpha() > 0))
+    };
+    assert_eq!([last_column(None), last_column(Some([0.0; 4]))], [Some(29), Some(30)]);
     // The end of the letters is at the end of the box then; far enough up, nothing is.
     assert_eq!(rows(30.0, true, None).0, Some(20));
     assert_eq!(rows(6.0, true, None), (None, None));

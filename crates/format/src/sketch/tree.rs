@@ -495,7 +495,7 @@ pub(crate) fn styles(cx: &mut Cx, l: &Value, w: f64, h: f64, node: &mut JsonMap<
     }
     // So is one that is turned, if only all the way round.
     if str_field(l, "_class") == Some("text") && l.get("rotation").and_then(Value::as_f64).is_some_and(|r| r != 0.0) {
-        super::path::outlined(node, "LETTERS");
+        super::path::outlined(node, "TURNED");
     }
     cx.shared.link(&cx.style_defs, l, node);
     // Borders split over copies aren't the shared style's border colours on the layer itself.

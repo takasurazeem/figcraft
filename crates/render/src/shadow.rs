@@ -22,6 +22,7 @@ use crate::draw::{fill_to_stroke_middle, hash_path, node_outline, stroke_area, s
 use crate::fx;
 use crate::fx::Shade;
 use crate::system_path::{Exact, Image};
+use crate::system_steps::Step;
 
 /// The largest spread drawn, in device pixels.
 const MAX_SPREAD_PX: f64 = 1e6;
@@ -225,6 +226,12 @@ impl System {
         System { corner, ..self }
     }
 
+    /// How a shadow of `radius` pixels cast from `xf` is moved to where it lies: one that is blurred is made on whole pixels.
+    fn step(self, xf: Affine, radius: f64) -> Step {
+        let place = if self.drawing && !self.half && radius > 0.0 { xf * figcraft_geom::Point::ORIGIN } else { figcraft_geom::Point::ORIGIN };
+        Step::at(place)
+    }
+
     /// How wide the box is that softens a shadow of `radius` pixels. At half the size it is half the one for the
     /// whole size, not that for half the radius.
     fn box_of(self, radius: f64) -> f64 {
@@ -251,12 +258,8 @@ impl System {
     }
 }
 
-/// The radius (pixels) from which the system casts a text's shadow from its letters as designed, not as fitted to the pixels.
-/// (Measured: at 2 it doesn't, at 25 it does; how it blurs changes at 10, see [`fx::shadow_box`].)
-const DESIGNED_FROM: f64 = 10.0;
-
-/// The radius (pixels) past which the system blurs a shadow at half the size. (Measured: 60 isn't, 75 is.)
-const SHADOW_HALVED_PAST: f64 = 64.0;
+/// The radius (pixels) past which the system blurs a shadow at half the size. (Measured: 63 isn't, 64 is.)
+const SHADOW_HALVED_PAST: f64 = 63.5;
 
 /// Blurs the coverage `p` of a shadow of `radius` pixels at half the size, in pixels twice as large, the first of which starts
 /// `before` this many of the pixmap's.
@@ -361,12 +364,17 @@ pub struct Caster<'a> {
     /// pixels, and those cast from its outline.
     pub cover: Option<Pixmap>,
     pub solid_cover: Option<Pixmap>,
+    /// What the node paints drawn on whole pixels, where `layer` isn't and that casts its soft shadows.
+    pub(crate) whole: Option<&'a Pixmap>,
+    /// Whether a sharp shadow is `layer` itself, moved.
+    pub(crate) inked: bool,
     /// See [`System::starting_at`].
     pub(crate) corner: (i64, i64),
     /// See [`solid_outline`].
     pub solid: Option<Vec<Outline>>,
-    /// The same with a text's letters as designed, where they are drawn fitted to the pixels: the system casts soft shadows from those.
-    designed: Option<Vec<Outline>>,
+    /// The same with a text's letters as high as designed, where they are drawn fitted to the pixels: the system casts soft
+    /// shadows from those.
+    pub(crate) designed: Option<Vec<Outline>>,
     /// The node's opacity, which the layer is drawn over its shadows at.
     pub opacity: f32,
     /// See [`translucent_cover`].
@@ -412,6 +420,11 @@ pub fn hiding_cover(doc: &Document, n: &Node, from_outline: bool) -> Option<Vec<
 }
 
 impl<'a> Caster<'a> {
+    /// Whether the shadows are cast from an outline, not from what the layer paints.
+    pub(crate) fn has_outline(&self) -> bool {
+        self.solid.is_some()
+    }
+
     /// What casts node `n`'s drop shadows from its `layer` (local → pixels through `xf`).
     /// `letters`: its outline as drawn, where that isn't the designed one (text on whole pixels).
     pub fn new(doc: &Document, n: &Node, layer: &'a Pixmap, xf: Affine, scale: f64, letters: Option<&Outline>) -> Self {
@@ -422,7 +435,6 @@ impl<'a> Caster<'a> {
         let cover = hiding_cover(doc, n, false).map(drawn).and_then(draw);
         let solid_cover = hiding_cover(doc, n, true).map(drawn).and_then(draw);
         let solid = solid_outline(doc, n);
-        let designed = solid.clone().filter(|_| system && letters.is_some());
         let solid = solid.map(drawn);
         let translucent = translucent_cover(doc, n);
         Caster {
@@ -432,9 +444,11 @@ impl<'a> Caster<'a> {
             silhouette,
             cover,
             solid_cover,
+            whole: None,
+            inked: false,
             corner: (0, 0),
             solid,
-            designed,
+            designed: None,
             opacity: n.opacity.clamp(0.0, 1.0),
             translucent,
             unfilled: system && unfilled(n),
@@ -512,21 +526,36 @@ pub fn drop_shadow(c: &Caster, s: &Shadow) -> Option<Pixmap> {
     let system = System { drawing: c.system, on: c.on, half: c.half, framed: false, corner: c.corner };
     let (dx, dy) = (s.offset.0 * c.scale, s.offset.1 * c.scale);
     let spread = if s.spread.is_finite() { s.spread } else { 0.0 };
-    let soft = s.radius * c.scale >= DESIGNED_FROM;
-    let solid = c.designed.as_deref().filter(|_| soft).or(c.solid.as_deref()).filter(|_| s.from_outline);
+    let soft = s.radius * c.scale > 0.0;
+    let whole = |v: f64| (v - v.round()).abs() < 1e-6;
+    let itself = c.inked && !soft && spread == 0.0 && whole(dx) && whole(dy);
+    let solid = c.designed.as_deref().filter(|_| soft).or(c.solid.as_deref()).filter(|_| s.from_outline && !itself);
+    let step = system.step(Affine::translate((dx, dy)) * c.xf, s.radius * c.scale);
+    let mut step_back = Step::at(figcraft_geom::Point::ORIGIN);
     let mut sh = match solid.or_else(|| c.silhouette.as_deref().filter(|_| spread != 0.0)) {
         Some(sil) if dx.is_finite() && dy.is_finite() => {
-            cast_alpha(sil, spread, Affine::translate((dx, dy)) * c.xf, w, h, system, s.radius * c.scale > 0.0)?
+            step_back = step;
+            cast_alpha(sil, spread, step.whole(Affine::translate((dx, dy)) * c.xf), w, h, system, s.radius * c.scale > 0.0)?
         }
         _ => {
-            let mut base = c.layer.clone();
+            let whole = c.whole.filter(|_| s.radius * c.scale > 0.0);
+            let mut base = whole.unwrap_or(c.layer).clone();
             fx::morph(&mut base, whole_px(spread * c.scale));
             let mut out = Pixmap::new(w, h)?;
-            out.draw_pixmap(whole_px(dx), whole_px(dy), base.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            let by = if whole.is_some() {
+                step_back = step;
+                let place = c.xf * figcraft_geom::Point::ORIGIN;
+                let from = |v: f64, by: f64| (crate::system_steps::whole(v + by) - crate::system_steps::whole(v)) as i32;
+                (from(place.x, dx), from(place.y, dy))
+            } else {
+                (whole_px(dx), whole_px(dy))
+            };
+            out.draw_pixmap(by.0, by.1, base.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             out
         }
     };
     system.soften(&mut sh, s.radius * c.scale);
+    step_back.mix(&mut sh);
     let shown = match (s.show_behind, solid, &c.translucent) {
         (false, Some(outline), Some(cover)) => {
             let shown = cut(cover, outline, s, c.xf, (dx, dy), c.unfilled)?;
@@ -597,11 +626,12 @@ fn inner_shadow_cut(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
     let at = Affine::translate((f64::from(pad) + dx, f64::from(pad) + dy)) * xf;
     let back = -i32::try_from(pad).ok()?;
     let around = system.at_pixel((back, back));
-    let big = cast_alpha(std::slice::from_ref(shape), -spread, at, w + pad * 2, h + pad * 2, around, s.radius * scale > 0.0)?;
+    let step = system.step(at, s.radius * scale);
+    let big = cast_alpha(std::slice::from_ref(shape), -spread, step.whole(at), w + pad * 2, h + pad * 2, around, s.radius * scale > 0.0)?;
     // The system casts it from a frame round the shape, which ends the blur's radius outside of its box however far
     // the shadow moves: it falls a little short at the edge it comes from. One that grows the shape leaves no end.
     let frame = (system.drawing && spread >= 0.0).then(|| {
-        let shift = Affine::translate((f64::from(pad), f64::from(pad))) * xf;
+        let shift = step.whole(Affine::translate((f64::from(pad), f64::from(pad))) * xf);
         let own = figcraft_geom::transform_rect_bbox(shift, Shape::bounding_box(&shape.0));
         let round = s.radius.abs() * scale;
         // Without a blur it is as wide as the shadow needs.
@@ -610,7 +640,7 @@ fn inner_shadow_cut(shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64, sys
         const HAIR: f64 = 1e-6;
         if system.framed { area } else { area.inflate(-HAIR, -HAIR).expand() }
     });
-    inner_from(big, pad, (w, h), scale, around, s, frame, edge)
+    inner_from(big, pad, (w, h), scale, (around, step), s, frame, edge)
 }
 
 /// An inner shadow without a blur or a spread as the system draws it: what lies in only one of the shape's box and the shape
@@ -663,7 +693,16 @@ pub fn inner_shadow_of(cover: &Pixmap, scale: f64, system: impl Into<System>, s:
     let mut big = Pixmap::new(cover.width() + pad * 2, cover.height() + pad * 2)?;
     big.draw_pixmap(at + whole_px(dx), at + whole_px(dy), cover.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     fx::morph(&mut big, -whole_px(spread));
-    inner_from(big, pad, (cover.width(), cover.height()), scale, system.at_pixel((-at, -at)), s, None, Some(cover))
+    inner_from(
+        big,
+        pad,
+        (cover.width(), cover.height()),
+        scale,
+        (system.at_pixel((-at, -at)), Step::at(figcraft_geom::Point::ORIGIN)),
+        s,
+        None,
+        Some(cover),
+    )
 }
 
 /// The inner shadow `s` from `big`: what casts it (the shape at the shadow's offset, less its
@@ -674,7 +713,7 @@ fn inner_from(
     pad: u32,
     (w, h): (u32, u32),
     scale: f64,
-    system: System,
+    (system, step): (System, Step),
     s: &Shadow,
     frame: Option<Rect>,
     edge: Option<&Pixmap>,
@@ -684,6 +723,7 @@ fn inner_from(
         fx::keep_within(&mut big, f);
     }
     system.soften(&mut big, s.radius * scale);
+    step.mix(&mut big);
     let mut out = Pixmap::new(w, h)?;
     let pad = i32::try_from(pad).ok()?;
     out.draw_pixmap(
@@ -890,6 +930,8 @@ pub fn outline_drop_shadow(
         span(((f64::from(y0) - reach - ay) / k).floor() - 1.0, ((f64::from(y0) + f64::from(h) + reach - ay) / k).ceil() + 1.0, MAX_SIDE + BLUR_ROOM)?;
     let small = Affine::new([c[0] / k, c[1] / k, c[2] / k, c[3] / k, (c[4] - ax) / k - f64::from(i0), (c[5] - ay) / k - f64::from(j0)]);
     let place = if smaller == 1 { own.at_pixel((i0, j0)) } else { system.into() };
+    let step = if smaller == 1 { place.step(small, s.radius * scale) } else { Step::at(figcraft_geom::Point::ORIGIN) };
+    let small = step.whole(small);
     let mut low = cast_alpha(outlines, spread, small, lw, lh, place, s.radius * scale > 0.0)?;
     let radius = (s.radius * scale).min(2.0 * fx::MAX_SIGMA);
     if system && smaller > 1 {
@@ -900,6 +942,7 @@ pub fn outline_drop_shadow(
         let on = place.on.map_or((0, 0), |on| on.at);
         let at = |v: f64, on: i32| (v + 1e-3).floor() as i64 + i64::from(on);
         place.starting_at((at(own.x0, on.0), at(own.y0, on.1))).soften(&mut low, radius / k);
+        step.mix(&mut low);
     }
     let mut out = Pixmap::new(w, h)?;
     // The system cuts it before it takes its colour ([`cut_and_tint`]).

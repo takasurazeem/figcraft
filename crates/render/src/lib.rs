@@ -35,6 +35,7 @@ mod system_backdrop;
 mod system_curves;
 mod system_path;
 mod system_picture;
+mod system_steps;
 mod tones;
 
 pub use dots::Dots;
@@ -981,6 +982,8 @@ mod system_layer_tests;
 mod system_mask_tests;
 #[cfg(test)]
 mod system_shadow_tests;
+#[cfg(test)]
+mod system_steps_tests;
 #[cfg(test)]
 mod system_text_tests;
 #[cfg(test)]

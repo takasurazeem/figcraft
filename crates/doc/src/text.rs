@@ -744,6 +744,9 @@ pub enum TextOutlined {
     No,
     /// The text's letters are its paint's shape, in the text's box.
     Letters,
+    /// The same, of a text that is turned, if only all the way round: the system's text drawing puts its letters right
+    /// where they are designed.
+    Turned,
     /// The text is a combined shape's only path: a layout takes it for as large as its letters.
     Shape,
 }

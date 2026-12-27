@@ -221,11 +221,11 @@ fn a_shadow_is_coloured_before_it_is_cut_under_a_fill_that_blends() {
         let cast = Shadow { color: Color::new(0.0, 0.0, 0.0, 0.1), offset: (0.0, 2.0), radius: 8.0, from_outline: true, ..Shadow::default() };
         n.effects = vec![Effect { kind: EffectKind::DropShadow(cast), visible: true }];
         let pix = crate::render_node(&d, frame, 1.0).unwrap();
-        (0..60).map(|y| pix.pixel(20, y).unwrap().alpha()).collect::<Vec<_>>()
+        pix.pixels().iter().map(|p| p.alpha()).collect::<Vec<_>>()
     };
     let (plain, blends) = (edge(figcraft_doc::color::BlendMode::Normal), edge(figcraft_doc::color::BlendMode::PlusLighter));
     // A level apart here and there, each a share cut to a whole one of its own.
-    assert!(plain != blends && plain.iter().zip(&blends).all(|(a, b)| a.abs_diff(*b) <= 1), "{plain:?} {blends:?}");
+    assert!(plain != blends && plain.iter().zip(&blends).all(|(a, b)| a.abs_diff(*b) <= 1));
 }
 
 /// The green of the pixel that the left side of a white frame crosses in the middle, half way down, with a sharp black

@@ -14,6 +14,7 @@ use figcraft_geom::{Affine, Rect};
 use tiny_skia::{Mask, Pixmap, PixmapPaint, Transform};
 
 use crate::shadow::{Outline, spread_alpha};
+use crate::system_steps::Step;
 
 /// Deepest ancestry walked (the renderer's nesting limit).
 const MAX_DEPTH: usize = 256;
@@ -44,6 +45,8 @@ pub struct EffectFrame<'a> {
     pub exact: bool,
     /// What lies under the layer at half the size, for a wide background blur.
     pub smaller: Option<&'a crate::system_backdrop::Smaller>,
+    /// Where the layer's box starts, in layer pixels.
+    pub place: figcraft_geom::Point,
 }
 
 /// One isolated surface of a render, and how it will be composited onto the surface below.
@@ -225,20 +228,20 @@ pub fn is_apart(under: Option<&Under>) -> bool {
     std::iter::successors(under, |u| u.below).any(|u| !u.replaces)
 }
 
-/// Takes from the first column and row of `cover` (`stride` numbers to a pixel) under `shape` (`xf`: local → its
-/// pixels) their share of a pixel once more: the system's picture of a blurred backdrop starts between two pixels, as
-/// the shape does, and ends on a whole one. That shows where the picture lies on nothing.
-pub fn soften_start(cover: &mut [u8], (width, stride): (usize, usize), (shape, xf): (&Outline, Affine)) {
-    use figcraft_geom::Shape;
-    let b = figcraft_geom::transform_rect_bbox(xf, shape.0.bounding_box());
-    let part = |v: f64| {
-        let whole = (v + 1e-3).floor();
-        (whole, 1.0 - (v - whole).max(0.0))
+/// Takes from the first and the last columns and rows of `cover` (`stride` numbers to a pixel) under a layer whose box is `b`
+/// there their share of a pixel once more: the system's picture of a blurred backdrop starts between two pixels, as
+/// the shape does, and is a whole number of them wide and high. That shows where the picture lies on nothing.
+pub fn soften_start(cover: &mut [u8], (width, stride): (usize, usize), b: Rect) {
+    // How much of pixel `i` of a line the picture of what lies from `from` to `to` covers.
+    let part = |i: usize, from: f64, to: f64| {
+        let end = from + (to - from - 1e-3).ceil();
+        let part = (end.min(i as f64 + 1.0) - from.max(i as f64)).clamp(0.0, 1.0);
+        if part < 1e-3 || part > 1.0 - 1e-3 { 1.0 } else { part }
     };
-    let ((x, across), (y, down)) = (part(b.x0), part(b.y0));
     for (i, row) in cover.chunks_exact_mut(width * stride).enumerate() {
+        let down = part(i, b.y0, b.y1);
         for (k, px) in row.chunks_exact_mut(stride).enumerate() {
-            let share = if k as f64 == x { across } else { 1.0 } * if i as f64 == y { down } else { 1.0 };
+            let share = down * part(k, b.x0, b.x1);
             if share < 1.0 {
                 px.iter_mut().for_each(|v| *v = (f64::from(*v) * share).round() as u8);
             }
@@ -247,8 +250,8 @@ pub fn soften_start(cover: &mut [u8], (width, stride): (usize, usize), (shape, x
 }
 
 /// Put the blurred `back` in the place of the pixels of `dst` at `at`, `opacity` of it, through the
-/// layer's `shape` (`xf`: local → the pixels of `back`); `apart`, where `dst` is a layer of its own ([`is_apart`]).
-pub fn put_through(dst: &mut Pixmap, at: (i32, i32), back: &Pixmap, (shape, xf): (&Outline, Affine), opacity: f32, apart: bool) {
+/// layer's `shape` (`xf`: local → the pixels of `back`); `apart`, the layer's box where `dst` is a layer of its own ([`is_apart`]).
+pub fn put_through(dst: &mut Pixmap, at: (i32, i32), back: &Pixmap, (shape, xf): (&Outline, Affine), opacity: f32, apart: Option<Rect>) {
     // With nothing to blur, what is there stays.
     if back.data().iter().all(|v| *v == 0) {
         return;
@@ -257,11 +260,23 @@ pub fn put_through(dst: &mut Pixmap, at: (i32, i32), back: &Pixmap, (shape, xf):
     let Some(size) = tiny_skia::IntSize::from_wh(cover.width(), cover.height()) else { return };
     let part = |c: &[u8; 4]| (f32::from(c[3]) * opacity).round() as u8;
     let mut through: Vec<u8> = cover.data().as_chunks::<4>().0.iter().map(part).collect();
-    if apart {
-        soften_start(&mut through, (cover.width() as usize, 1), (shape, xf));
+    if let Some(own) = apart {
+        soften_start(&mut through, (cover.width() as usize, 1), own);
     }
     let Some(mask) = Mask::from_vec(through, size) else { return };
     replace(dst, at, back, Some((&mask, (0, 0))));
+}
+
+/// The box of `n`, whose outline is `shape`, in the pixels `xf` puts it on: a text's own box, not its letters'.
+pub fn own_box(n: &Node, shape: &Outline, xf: Affine) -> Rect {
+    let own = if matches!(n.kind, NodeKind::Text(_)) { n.local_rect() } else { figcraft_geom::Shape::bounding_box(&shape.0) };
+    figcraft_geom::transform_rect_bbox(xf, own)
+}
+
+/// Where that starts.
+pub fn place(n: &Node, shape: &Outline, xf: Affine) -> figcraft_geom::Point {
+    let at = own_box(n, shape, xf).origin();
+    if at.is_finite() { at } else { figcraft_geom::Point::ORIGIN }
 }
 
 /// Pixels around a layer its backdrop effects read at `scale`.
@@ -274,7 +289,7 @@ pub fn pad(n: &Node, scale: f64) -> u32 {
 /// from `back`: its backdrop around the layer, `pad` pixels more each way. `shape` maps through
 /// `xf` (local → layer pixels) at `scale` device pixels per unit. `None` when nothing shows.
 pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, smaller } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, smaller, place } = frame;
     let pad_i = i32::try_from(pad).ok()?;
     let mut out: Option<Pixmap> = None;
     let mut cov: Option<Pixmap> = None;
@@ -296,6 +311,13 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 }
                 let exact = exact && !blur.is_progressive() && sigma < system_backdrop::HALVED_FROM;
                 let mut b = back.clone();
+                // Made on pixels that start where the layer does, from what lies behind moved onto them, and moved back.
+                let step = Step::at(if exact { place } else { figcraft_geom::Point::ORIGIN });
+                let stepped = step.back != (0.0, 0.0);
+                let seen = seen.map(|r| if stepped { r + figcraft_geom::kurbo::Vec2::from(step.back) } else { r });
+                if stepped {
+                    b = glass::moved(&b, (-step.back.0, -step.back.1), true)?;
+                }
                 if let Some(r) = seen {
                     extend_from(&mut b, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
                 }
@@ -307,6 +329,9 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 }
                 if !exact {
                     fx::saturate(&mut b, colour, fx::REC_709);
+                }
+                if stepped {
+                    b = glass::moved(&b, step.shares, false)?;
                 }
                 let mut l = Pixmap::new(w, h)?;
                 let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
@@ -446,6 +471,7 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
             seen: doc.system_drawing(id).then(|| seen(self::seen(&shape, xf))),
             exact: doc.system_drawing(id),
             smaller: None,
+            place: place(n, &shape, xf),
         },
     )
 }

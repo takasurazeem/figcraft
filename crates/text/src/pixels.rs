@@ -45,8 +45,7 @@ impl Glyph {
         if !upright || self.warp != Affine::IDENTITY || !(px.is_finite() && px > 0.0 && at.is_finite()) {
             return None;
         }
-        let steps = steps(px);
-        let at = Point::new(((at.x + SHORT) * steps).floor() / steps, (at.y - LOW).ceil());
+        let at = Point::new(across(at.x, px), (at.y - LOW).ceil());
         let mut p = (*self.face.outline_at(self.gid, &self.coords)).clone();
         p.apply_affine(Affine::scale(px / self.face.upem));
         if (px - px.round()).abs() < 1e-3
@@ -59,6 +58,25 @@ impl Glyph {
         p.apply_affine(xf.inverse() * Affine::translate((at.x, at.y)));
         Some(p)
     }
+}
+
+impl Glyph {
+    /// The glyph's outline in layout coordinates as the system casts a soft shadow from it: where [`Glyph::pixel_path`] starts it
+    /// along the line, but as high as designed. `None` where that is.
+    pub fn shadow_path(&self, xf: Affine) -> Option<BezPath> {
+        let a = xf.as_coeffs()[0];
+        self.pixel_path(xf)?;
+        let x = (xf * Point::new(self.x, self.y)).x;
+        let mut p = self.path();
+        p.apply_affine(Affine::translate(((across(x, self.size * a) - x) / a, 0.0)));
+        Some(p)
+    }
+}
+
+/// Where a letter `px` pixels tall starts whose place is `x`.
+fn across(x: f64, px: f64) -> f64 {
+    let steps = steps(px);
+    ((x + SHORT) * steps).floor() / steps
 }
 
 /// How many places a letter `px` pixels tall can start at within a pixel.

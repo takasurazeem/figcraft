@@ -139,7 +139,8 @@ fn spans(start: i32, n: usize, clip: (f64, f64), t: f64, s: f64, len: usize) -> 
 ///   is drawn unblended: each pixel shows the one under its middle;
 /// - another still shown smaller is scaled to the next whole number of pixels ([`resized`]), as Core
 ///   Graphics does at high quality: across, to whole levels, then down;
-/// - what that leaves, a fraction of a pixel or an enlargement, blends neighbours by [`BLENDS`].
+/// - one at its own size shows the nearest of its pixels in each, the later of two as near;
+/// - what else is left, a fraction of a pixel or an enlargement, blends neighbours by [`BLENDS`].
 ///
 /// The image ends where its own edge cuts a pixel; not again where the edge of `clip` (the shape it
 /// fills, in device pixels) does, which fades it once already. One that `goes_on` shows its edge pixels
@@ -166,13 +167,15 @@ pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect, goes
         sy *= f64::from(h) / f64::from(next.height());
         half = Some((next, held));
     }
+    // At its own size.
+    let full = half.is_none() && (shown_x - f64::from(src.width())).abs() < 1e-3 && (shown_y - f64::from(src.height())).abs() < 1e-3;
     let src = half.as_ref().map_or(src, |(p, _)| p);
     let _drawn = crate::layer_budget::Held::take(area.width(), area.height(), 1)?;
-    let (cols, wide) = scaled_axis((area.x(), area.width() as usize), (tx, sx), src.width() as usize)?;
-    let (rows, high) = scaled_axis((area.y(), area.height() as usize), (ty, sy), src.height() as usize)?;
+    let (cols, wide) = scaled_axis((area.x(), area.width() as usize), (tx, sx), src.width() as usize, full)?;
+    let (rows, high) = scaled_axis((area.y(), area.height() as usize), (ty, sy), src.height() as usize, full)?;
     let (mut cols, mut rows) = (cols, rows);
     let at = (tx - f64::from(area.x()), ty - f64::from(area.y()));
-    let by_system = if (whole && see_through()) || sx <= 0.0 || sy <= 0.0 {
+    let by_system = if full || (whole && see_through()) || sx <= 0.0 || sy <= 0.0 {
         None
     } else {
         crate::system_picture::draw(src, at, (shown_x, shown_y), (area.width(), area.height()))
@@ -238,9 +241,9 @@ const BLENDS: [f64; 9] = [0.0, 0.0625, 0.125, 0.25, 0.5, 0.75, 0.875, 0.9375, 1.
 
 /// For `n` device pixels from `start`, the pixels each shows along an axis of an image `len` pixels
 /// long, whose pixel `u` lies at `t + u * s` (device), once it is scaled to the whole number of
-/// pixels also returned: [`BLENDS`] of two neighbours. Past the image its edge pixels show. `None`
+/// pixels also returned: [`BLENDS`] of two neighbours, or the `nearest`. Past the image its edge pixels show. `None`
 /// where there is nothing to weigh, or too much.
-fn scaled_axis((start, n): (i32, usize), (t, s): (f64, f64), len: usize) -> Option<(Vec<Span>, usize)> {
+fn scaled_axis((start, n): (i32, usize), (t, s): (f64, f64), len: usize, nearest: bool) -> Option<(Vec<Span>, usize)> {
     len.checked_sub(1)?;
     let shown = s.abs() * len as f64;
     if !(shown.is_finite() && t.is_finite()) || n as f64 * (4.0 / s.abs() + 4.0) > MAX_WORK as f64 {
@@ -253,6 +256,7 @@ fn scaled_axis((start, n): (i32, usize), (t, s): (f64, f64), len: usize) -> Opti
         .map(|i| {
             let at = (f64::from(start) + i as f64 + 0.5 - from) * (whole as f64 / shown) - 0.5;
             let at = at.clamp(0.0, (whole - 1) as f64);
+            let at = if nearest { (at + 0.5 + 1e-3).floor().min((whole - 1) as f64) } else { at };
             let (one, eighth) = (at as usize, (at.fract() * 8.0).round() as usize);
             let next = BLENDS.get(eighth).copied().unwrap_or(0.0) as f32;
             let (mut first, mut weights) = match next {

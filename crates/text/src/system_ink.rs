@@ -34,16 +34,17 @@ pub fn system_ink() -> bool {
 /// How much of each pixel of a `width` × `height` image `glyphs` cover, placed by `xf` (layout to
 /// pixels), row by row, as the system draws them. The image is a part of one with `corner.0` more columns
 /// before it and `corner.1` more rows after it: how the system rounds goes by the place on that. `None` where
-/// it can't: another system, a font it can't read, or text that is flattened or on a path.
-pub fn glyph_cover(glyphs: &[&Glyph], xf: Affine, (width, height): (usize, usize), corner: (usize, usize)) -> Option<Vec<u8>> {
+/// it can't: another system, a font it can't read, or text that is flattened or on a path. Text that is `turned`, if only
+/// all the way round, is drawn right where it lies.
+pub fn glyph_cover(glyphs: &[&Glyph], (xf, turned): (Affine, bool), (width, height): (usize, usize), corner: (usize, usize)) -> Option<Vec<u8>> {
     if !system_ink() || width == 0 || height == 0 || glyphs.is_empty() {
         return None;
     }
     #[cfg(target_os = "macos")]
-    return mac::cover(glyphs, xf, (width, height), corner);
+    return mac::cover(glyphs, (xf, turned), (width, height), corner);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (xf, corner);
+        let _ = (xf, turned, corner);
         None
     }
 }
@@ -81,6 +82,9 @@ mod mac {
     /// The system puts a baseline up to a thousandth of a pixel below a whole one on that; files hold places in
     /// thousandths, and sums of them end a hair past it.
     const NOISE: f64 = 1e-8;
+
+    /// The sine of a turn all the way round, as numbers of this kind have it.
+    const HAIR_OF_A_TURN: f64 = 2.45e-16;
 
     /// The most fonts kept open.
     const MAX_FONTS: usize = 256;
@@ -149,7 +153,7 @@ mod mac {
         Some(values)
     }
 
-    pub fn cover(glyphs: &[&Glyph], xf: Affine, size: (usize, usize), (skip, foot): (usize, usize)) -> Option<Vec<u8>> {
+    pub fn cover(glyphs: &[&Glyph], (xf, turned): (Affine, bool), size: (usize, usize), (skip, foot): (usize, usize)) -> Option<Vec<u8>> {
         let xf = Affine::translate((skip as f64, 0.0)) * xf;
         let (width, height) = (skip + size.0, foot + size.1);
         let [a, b, c, d, ..] = xf.as_coeffs();
@@ -157,7 +161,7 @@ mod mac {
             return None;
         }
         // Text that is turned, mirrored or stretched is drawn upright at its own size, in a context that is.
-        let turned = b != 0.0 || c != 0.0 || a <= 0.0 || (a - d).abs() >= 1e-9 * a;
+        let turned = turned || b != 0.0 || c != 0.0 || a <= 0.0 || (a - d).abs() >= 1e-9 * a;
         // Runs of one font and size, in order.
         let mut runs: Vec<(CGFont, f64, Vec<u16>, Vec<CGPoint>)> = Vec::new();
         let mut last: Option<(u32, Coords, f64)> = None;
@@ -183,7 +187,11 @@ mod mac {
         ctx.set_allows_font_smoothing(false);
         ctx.set_gray_fill_color(1.0, 1.0);
         if turned {
+            ctx.set_should_subpixel_quantize_fonts(false);
+            ctx.set_allows_font_subpixel_quantization(false);
             let [a, b, c, d, x, y] = xf.as_coeffs();
+            // A turn all the way round leaves a hair in the matrix, and the system fits no letter to the pixels in such.
+            let b = if b == 0.0 && c == 0.0 { HAIR_OF_A_TURN } else { b };
             ctx.concat_ctm(CGAffineTransform::new(a, -b, -c, d, x, height as f64 - y));
         }
         for (font, px, ids, at) in &runs {
@@ -210,16 +218,24 @@ mod tests {
         let l = crate::layout(&t, None, None);
         let glyphs: Vec<_> = l.glyphs.iter().collect();
         let Some(base) = l.lines.first().map(|l| l.baseline.round() as usize) else { return };
-        let cover = |xf| super::glyph_cover(&glyphs, xf, (60, 60), (0, 0));
+        let cover = |xf| super::glyph_cover(&glyphs, (xf, false), (60, 60), (0, 0));
         super::set_system_ink(true);
         let Some(drawn) = cover(Affine::IDENTITY) else { return }; // A font the system can't open here.
         let row = |y: usize| drawn[y * 60..(y + 1) * 60].iter().map(|v| u32::from(*v)).sum::<u32>();
         assert!(row(base - 2) > 500 && row(base + 1) == 0, "{} over the baseline, {} under it", row(base - 2), row(base + 1));
-        // Turned a quarter about the middle of the picture, it covers the same pixels turned.
+        // Turned a quarter about the middle of the picture, it covers the pixels it does turned all the way round.
+        let drawn = super::glyph_cover(&glyphs, (Affine::IDENTITY, true), (60, 60), (0, 0)).unwrap();
         let turned = cover(Affine::translate((60.0, 0.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2)).unwrap();
         let off = |x: usize, y: usize| turned[x * 60 + 59 - y].abs_diff(drawn[y * 60 + x]);
         let far = (0..3600).filter(|i| off(i % 60, i / 60) > 60).count();
         assert!(far < 30, "{far} pixels");
+        // Turned all the way round, it starts right where it lies, between pixels too.
+        let across = |turned: bool, x: f64| {
+            let xf = Affine::translate((x, 0.0));
+            super::glyph_cover(&glyphs, (xf, turned), (60, 60), (0, 0)).unwrap()
+        };
+        assert_eq!(across(false, 5.0), across(false, 5.1));
+        assert_ne!(across(true, 5.0), across(true, 5.1));
         super::set_system_ink(false);
         assert!(cover(Affine::IDENTITY).is_none());
         super::set_system_ink(true);

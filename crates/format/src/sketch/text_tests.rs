@@ -400,7 +400,7 @@ fn many_font_features_leave_the_position() {
 /// operand of a combined shape or all of one, masks, is turned, or has fills that blend with each other.
 #[test]
 fn texts_drawn_as_shapes_are_marked() {
-    use figcraft_doc::TextOutlined::{Letters, No, Shape};
+    use figcraft_doc::TextOutlined::{Letters, No, Shape, Turned};
     let label = |name: &str| text(name, 0.0, 0.0, 40.0, 20.0, "Hg", &[(0, 2, "Helvetica", 14.0, BLACK)]);
     let group = |name: &str, layers: Vec<Value>| {
         let mut g = group(name, 0.0, 0.0, 40.0, 20.0, layers);
@@ -436,7 +436,7 @@ fn texts_drawn_as_shapes_are_marked() {
     let how = |name: &str| data(&doc, name).outlined;
     assert_eq!(how("Multiplied"), Letters);
     assert_eq!(doc.nodes().find(|n| n.name == "Multiplied").unwrap().blend, figcraft_doc::color::BlendMode::Multiply);
-    assert_eq!(["Plain", "Turned", "Blended", "Only", "Operand", "Mask"].map(how), [No, Letters, Letters, Shape, Letters, Letters]);
+    assert_eq!(["Plain", "Turned", "Blended", "Only", "Operand", "Mask"].map(how), [No, Turned, Letters, Shape, Letters, Letters]);
     assert_eq!(doc.nodes().find(|n| n.name == "Blended").unwrap().blend, figcraft_doc::color::BlendMode::Normal, "in a group of its own");
 }
 

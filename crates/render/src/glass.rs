@@ -1033,7 +1033,7 @@ impl Light {
 }
 
 /// `p` moved by part of a pixel, `by` (0 to 1) each way: to the right and down, or back.
-fn moved(p: &Pixmap, by: (f64, f64), back: bool) -> Option<Pixmap> {
+pub(crate) fn moved(p: &Pixmap, by: (f64, f64), back: bool) -> Option<Pixmap> {
     let mut out = Pixmap::new(p.width(), p.height())?;
     let (w, h) = (i64::from(p.width()), i64::from(p.height()));
     let px = p.data().as_chunks::<4>().0;
@@ -1054,22 +1054,22 @@ fn moved(p: &Pixmap, by: (f64, f64), back: bool) -> Option<Pixmap> {
 }
 
 /// [`pulled`] as the system draws it: on pixels that start where the layer's box does. Where that is between two of the
-/// image's, what lies behind is moved onto them and the glass back, each softened by that. Measured half way between two;
-/// elsewhere it is drawn where it lies.
+/// image's, what lies behind is moved onto them and the glass back, by the system's steps ([`crate::system_steps::Step`]), each
+/// softened by that.
 fn on_own_pixels(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, uncut, seen, exact, .. } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, uncut, seen, exact, place, .. } = frame;
     let own = figcraft_geom::transform_rect_bbox(xf, shape.0.bounding_box());
-    let part = |v: f64| {
-        let f = v - (v + 1e-3).floor();
-        if (f - 0.5).abs() < 0.05 { f } else { 0.0 }
-    };
-    let by = (part(own.x0), part(own.y0));
-    if !exact || by == (0.0, 0.0) || !(own.x0.is_finite() && own.y0.is_finite()) {
+    if !exact || !(own.x0.is_finite() && own.y0.is_finite()) {
         return pulled(g, frame);
     }
+    let step = crate::system_steps::Step::at(place);
+    let by = step.shares;
     let _held = crate::layer_budget::Held::take(back.width(), back.height(), 3)?;
-    let shift = -figcraft_geom::kurbo::Vec2::new(by.0, by.1);
-    let behind = moved(back, by, true)?;
+    if step.back == (0.0, 0.0) {
+        return pulled(g, frame);
+    }
+    let shift = figcraft_geom::kurbo::Vec2::from(step.back);
+    let behind = moved(back, (-step.back.0, -step.back.1), true)?;
     let there = EffectFrame { back: &behind, xf: Affine::translate(shift) * xf, uncut: true, seen: seen.map(|r| r + shift), ..frame };
     let mut drawn = pulled(g, there)?;
     // Nothing of it lies past the box there.

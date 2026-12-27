@@ -86,6 +86,7 @@ fn paragraph(s: &Value, td: &mut TextData) {
     };
     td.outlined = match text(s, "textOutlined") {
         Some("LETTERS") => TextOutlined::Letters,
+        Some("TURNED") => TextOutlined::Turned,
         Some("SHAPE") => TextOutlined::Shape,
         _ => TextOutlined::No,
     };

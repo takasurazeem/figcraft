@@ -237,7 +237,7 @@ fn letters_as_shapes(mut node: Value) -> Value {
 }
 
 /// Mark the text `node` as its letters' outlines, not letters the system draws: `how` is
-/// "LETTERS", or "SHAPE" for a combined shape's only path.
+/// "LETTERS", "TURNED" for one that is turned, or "SHAPE" for a combined shape's only path.
 pub(super) fn outlined(node: &mut JsonMap<String, Value>, how: &str) {
     if node.get("type").and_then(Value::as_str) == Some("TEXT")
         && let Some(m) = node.get_mut("style").and_then(Value::as_object_mut)
