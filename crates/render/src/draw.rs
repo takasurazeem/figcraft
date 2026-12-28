@@ -2146,9 +2146,11 @@ fn backdrop_layer(
     let glass = n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::Glass(_)));
     // A layer that only lies beside it, in the same pixels, isn't taken in.
     let mut back = back;
-    if below.is_some_and(|b| b.beside)
+    // Glass takes in what the frames round it cut off as well.
+    let open = if glass && below.is_some() { crate::system_backdrop::cut_into(ctx.doc, n) } else { Vec::new() };
+    if (below.is_some_and(|b| b.beside) || !open.is_empty())
         && let Some(alone) =
-            crate::system_backdrop::beneath_alone(ctx, n.id, figcraft_geom::transform_rect_bbox(ctx.doc.world_transform(n.id), n.local_rect()))
+            crate::system_backdrop::beneath_alone(ctx, n.id, figcraft_geom::transform_rect_bbox(ctx.doc.world_transform(n.id), n.local_rect()), open)
         && let Some(part) = backdrop::backdrop(&alone, None, on.0.saturating_sub(p), on.1.saturating_sub(p), back.width(), back.height())
     {
         back = part;
@@ -3442,6 +3444,10 @@ fn draw_cut_to(
     clip: Option<&BezPath>,
     draw: impl FnOnce(&Ctx, &mut Pixmap, Affine),
 ) {
+    if ctx.until.is_some_and(|u| !u.cuts(n.id)) {
+        draw(ctx, pix, xf);
+        return;
+    }
     let (pw, ph) = (pix.width(), pix.height());
     let dev = device_rect(xf, own);
     let Some(ir) = int_rect(dev, (pw, ph)) else { return };

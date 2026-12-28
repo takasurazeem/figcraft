@@ -45,12 +45,19 @@ pub struct Until {
     reached: Cell<bool>,
     /// It is drawn at the size of the export, not a smaller one.
     full: bool,
+    /// The frames round the layer that don't cut what lies in them.
+    open: Vec<NodeId>,
 }
 
 impl Until {
     /// Whether what is drawn is smaller than the export.
     pub(crate) fn is_smaller(&self) -> bool {
         !self.full
+    }
+
+    /// Whether frame `id` cuts what lies in it. (One that holds a glass doesn't for what that takes in.)
+    pub(crate) fn cuts(&self, id: NodeId) -> bool {
+        !self.open.contains(&id)
     }
 
     /// Whether a render that comes to `layer` ends there, or has ended.
@@ -177,7 +184,7 @@ pub(crate) fn beneath(ctx: &Ctx, id: NodeId, room: Room, by: u8) -> Option<Small
     let mut pix = Pixmap::new(view.width, view.height)?;
     let on_page = |x: f64, y: f64| (export.view.origin.0 + x / s, export.view.origin.1 + y / s);
     let within = Rect::from_points(on_page(seen.x0, seen.y0), on_page(seen.x1, seen.y1));
-    let until = Until { layer: id, within, shadowed: shadowed_group(ctx.doc, id), reached: Cell::new(false), full: false };
+    let until = Until { layer: id, within, shadowed: shadowed_group(ctx.doc, id), reached: Cell::new(false), full: false, open: Vec::new() };
     let bounds = crate::draw::Bounds::default();
     let half = Ctx { scale: view.scale, under: None, cut: None, fade: None, until: Some(&until), bounds: &bounds, ..*ctx };
     crate::draw::at_layer_depth(0, || {
@@ -199,13 +206,13 @@ pub(crate) fn beneath(ctx: &Ctx, id: NodeId, room: Room, by: u8) -> Option<Small
 }
 
 /// What lies under layer `id`, whose box on the page is `own`, drawn again on an image like the whole export, without the
-/// layers that lie right beside it. `None` where the render can't draw it again.
-pub(crate) fn beneath_alone(ctx: &Ctx, id: NodeId, own: Rect) -> Option<Pixmap> {
+/// layers that lie right beside it, and not cut by the frames in `open`. `None` where the render can't draw it again.
+pub(crate) fn beneath_alone(ctx: &Ctx, id: NodeId, own: Rect, open: Vec<NodeId>) -> Option<Pixmap> {
     let export = ctx.export.filter(|_| ctx.until.is_none() && ctx.system_edges)?;
     let view = export.view;
     let _held = crate::layer_budget::Held::take(view.width, view.height, 1)?;
     let mut pix = Pixmap::new(view.width, view.height)?;
-    let until = Until { layer: id, within: own, shadowed: shadowed_group(ctx.doc, id), reached: Cell::new(false), full: true };
+    let until = Until { layer: id, within: own, shadowed: shadowed_group(ctx.doc, id), reached: Cell::new(false), full: true, open };
     let bounds = crate::draw::Bounds::default();
     let again = Ctx { scale: view.scale, under: None, cut: None, fade: None, until: Some(&until), bounds: &bounds, ..*ctx };
     crate::draw::at_layer_depth(0, || {
@@ -214,6 +221,23 @@ pub(crate) fn beneath_alone(ctx: &Ctx, id: NodeId, own: Rect) -> Option<Pixmap> 
         }
     });
     until.reached().then_some(pix)
+}
+
+/// The frames that clip layer `n` round it where one of them, by its corners or its sides, cuts into the layer's box; else none.
+pub(crate) fn cut_into(doc: &Document, n: &figcraft_doc::Node) -> Vec<NodeId> {
+    use figcraft_geom::kurbo::Shape;
+    let up = |n: &figcraft_doc::Node| doc.node(n.parent?);
+    let clips: Vec<_> = std::iter::successors(up(n), |n| up(n)).take(10_000).filter(|f| f.clip && f.kind.is_frame_like()).collect();
+    let own = doc.world_transform(n.id);
+    let cuts = |f: &&figcraft_doc::Node| {
+        let world = doc.world_transform(f.id);
+        // Its corners, by a hair within it: a side that both share cuts nothing.
+        let within = n.local_rect().inset(-0.01);
+        let corners = [(within.x0, within.y0), (within.x1, within.y0), (within.x1, within.y1), (within.x0, within.y1)];
+        let Some((outline, _)) = crate::draw::node_outline(doc, f).filter(|_| world.determinant().abs() > 1e-12) else { return false };
+        corners.iter().any(|c| outline.winding(world.inverse() * own * figcraft_geom::Point::new(c.0, c.1)) == 0)
+    };
+    if clips.iter().any(cuts) { clips.iter().map(|f| f.id).collect() } else { Vec::new() }
 }
 
 /// The nearest group or frame round layer `id` that casts a shadow.

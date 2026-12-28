@@ -279,6 +279,31 @@ fn glass_at_a_clip_on_whole_pixels_sees_past_it() {
     }
 }
 
+/// So does glass at the round end of a clip: it takes in all of what lies under it, not what the clip leaves of that.
+#[test]
+fn glass_in_a_round_clip_sees_what_that_cuts_off() {
+    let shown = |under: f64| {
+        let (mut d, page) = page();
+        let grey = Color { r: 0.4, g: 0.4, b: 0.4, a: 1.0 };
+        shape(&mut d, page, NodeKind::Rectangle, [0.0, 0.0, 60.0, 60.0], Color::WHITE);
+        let clip = d.create(page, NodeKind::Frame, "Clip", 10.0, 10.0, 40.0, 40.0).unwrap();
+        let n = d.get_mut(clip).unwrap();
+        (n.clip, n.corners.radii) = (true, [under; 4]);
+        n.fills.clear();
+        shape(&mut d, clip, NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], grey);
+        let id = shape(&mut d, clip, NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], grey);
+        let n = d.get_mut(id).unwrap();
+        n.fills.clear();
+        let glass =
+            figcraft_doc::Glass { pull: true, depth: 2.0, refraction: 0.0, frost: 12.0, light_intensity: 0.0, ..figcraft_doc::Glass::default() };
+        n.effects = vec![Effect { kind: EffectKind::Glass(glass), visible: true }];
+        let p = crate::render_node(&d, page, 1.0).unwrap();
+        [18, 20, 24, 30].map(|at| p.pixel(at, at).unwrap().red())
+    };
+    assert_eq!(shown(0.0), [102; 4]);
+    assert_eq!(shown(20.0), [102; 4]);
+}
+
 /// A frame's inner shadows blend with its own fill alone where none of its fills blends, whether it clips or not.
 #[test]
 fn inner_shadows_blend_with_the_frames_own_fill_only() {
