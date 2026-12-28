@@ -17,6 +17,7 @@ replaced.
 | Layer | Crate | Lines | Role |
 |---|---|---|---|
 | L0 | `figcraft-geom` | ~0.5k | Affine transforms, shape path builders (rounded and smoothed corners, polygons, stars, arcs) on kurbo |
+| L0 | `figcraft-system-blur` | ~0.2k | Gaussian blurs by Core Image on macOS, for pages drawn as the system draws them; the one crate with `unsafe` |
 | L0 | `figcraft-color` | ~1.3k | Colours (HSB/HSL, LCH/OKLCH, hex/CSS, Display P3), paints (solid, gradients, image), blend modes |
 | L1 | `figcraft-doc` | ~8.5k | Document model: pages, node tree in a persistent map (`imbl`, stable ids), properties, components, styles, variables, prototype data, comments, versions. Serde everywhere |
 | L2 | `figcraft-layout` | ~1.8k | Auto layout (horizontal, vertical, wrap, grid; hug/fill/fixed; min/max), constraints, layout grid geometry |
@@ -80,7 +81,7 @@ effort). Exports: PNG, JPG, WebP, SVG, PDF, code and `.fig` (experimental). The 
 ## Robustness
 
 Workspace lints deny `unwrap`, `expect`, `panic!` and friends in shipped code; `unsafe_code` is
-forbidden. `figcraft_engine::guard` turns a panicking command into an error and rolls the document
+forbidden, but in `crates/system-blur/src/mac.rs`, which calls Core Image. `figcraft_engine::guard` turns a panicking command into an error and rolls the document
 back, and a panic in a `Session::grouped` closure outside any command rolls the group back like a
 failure before the panic continues; the desktop app also guards each UI frame. The browser build can't catch a panic (wasm32 aborts), so there a panic stops the page and its panic hook keeps the files with unsaved changes in local storage for the next page. Junk-parameter sweeps run every command with bad
 input.

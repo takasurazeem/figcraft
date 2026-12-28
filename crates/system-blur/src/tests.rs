@@ -36,12 +36,33 @@ fn the_numbers_lie_between_the_levels() {
     assert!(soft.is_none_or(|s| s.iter().flatten().any(|v| (v - v.round()).abs() > 0.2)));
 }
 
+/// Threads that blur at once each get what one alone does.
+#[test]
+fn many_threads_blur_at_once() {
+    let rgba = columns();
+    let picture = Picture::new(&rgba, 64, 32);
+    let of = |sigma: f64| numbers(picture, sigma, false);
+    let sigmas: Vec<f64> = (1..=8).map(f64::from).collect();
+    let alone: Vec<_> = sigmas.iter().map(|s| of(*s)).collect();
+    let together: Vec<_> = std::thread::scope(|scope| {
+        let runs: Vec<_> = sigmas.iter().map(|s| scope.spawn(move || (0..20).map(|_| of(*s)).collect::<Vec<_>>())).collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    assert!(alone.iter().zip(&together).all(|(one, all)| all.iter().all(|a| a == one)));
+}
+
 #[test]
 fn what_is_no_picture_is_refused() {
     let rgba = [0_u8; 15];
     assert!(levels(Picture::new(&rgba, 2, 2), 1.0, false).is_none());
     assert!(numbers(Picture::new(&[], 0, 0), 1.0, false).is_none());
     assert!(levels(Picture::new(&[0; 4], 1, 1), f64::NAN, false).is_none());
+    assert!(levels(Picture::new(&[0; 4], 1, 1), 0.0, false).is_none());
+    // Too long a side for the system, and a part that isn't in the picture.
+    assert!(levels(Picture::new(&vec![0; 20_000 * 4], 20_000, 1), 1.0, false).is_none());
+    let four = [0; 16];
+    assert!(levels(Picture { part: [1, 0, 2, 2], ..Picture::new(&four, 2, 2) }, 1.0, false).is_none());
+    assert!(levels(Picture { part: [u32::MAX, 0, 1, 1], ..Picture::new(&four, 2, 2) }, 1.0, false).is_none());
 }
 
 /// What lies round the part that is blurred doesn't count, and that comes out as if it were alone.

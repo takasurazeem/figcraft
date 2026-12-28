@@ -21,6 +21,7 @@ unsafe extern "C" {
     static kCIContextWorkingFormat: &'static NSString;
     static kCIContextWorkingColorSpace: &'static NSString;
     static kCIContextCacheIntermediates: &'static NSString;
+    static kCIContextUseSoftwareRenderer: &'static NSString;
 }
 
 /// A `CGColorSpace`, of which only none is passed here.
@@ -42,7 +43,8 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
-/// A context that works in 16-bit numbers and leaves the colours as they are.
+/// A context that works in 16-bit numbers, leaves the colours as they are and draws without the graphics processor: as fast at the
+/// sizes there are here, and the same on every Mac.
 fn context() -> Option<&'static NSObject> {
     static CONTEXT: OnceLock<Option<Context>> = OnceLock::new();
     let made = CONTEXT.get_or_init(|| {
@@ -54,9 +56,14 @@ fn context() -> Option<&'static NSObject> {
         let space_key = unsafe { kCIContextWorkingColorSpace };
         // SAFETY: as above.
         let cache_key = unsafe { kCIContextCacheIntermediates };
-        let (format, none, no) = (NSNumber::new_i32(format), NSNull::null(), NSNumber::new_bool(false));
-        let options: Retained<NSDictionary<NSString, AnyObject>> =
-            NSDictionary::from_slices(&[format_key, space_key, cache_key], &[format.as_ref(), none.as_ref(), no.as_ref()]);
+        // SAFETY: as above.
+        let software_key = unsafe { kCIContextUseSoftwareRenderer };
+        let (format, none) = (NSNumber::new_i32(format), NSNull::null());
+        let (no, yes) = (NSNumber::new_bool(false), NSNumber::new_bool(true));
+        let options: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(
+            &[format_key, space_key, cache_key, software_key],
+            &[format.as_ref(), none.as_ref(), no.as_ref(), yes.as_ref()],
+        );
         // SAFETY: the class method takes a dictionary of options and returns an autoreleased context or nil.
         let made: Option<Retained<NSObject>> = unsafe { msg_send![class!(CIContext), contextWithOptions: &*options] };
         made.map(Context)

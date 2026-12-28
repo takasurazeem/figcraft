@@ -6,13 +6,26 @@ license.workspace = true
 rust-version.workspace = true
 description = "Gaussian blurs by the system itself (Core Image, macOS), for pages drawn as the system draws them"
 
-# The one crate that may call the system without a safe wrapper, there being none for Core Image: the workspace's lints
-# but for `unsafe_code`, with every such block explained. Nothing else belongs here.
+# The one crate that may call the system without a safe wrapper, there being none for Core Image, and only in `src/mac.rs`,
+# which allows it for itself. The workspace forbids `unsafe_code`, which nothing under it can allow, so the lints are listed
+# here: the workspace's, and those that have every such block explained. Nothing else belongs in this crate.
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 
