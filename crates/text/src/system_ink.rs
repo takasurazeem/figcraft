@@ -122,8 +122,8 @@ mod mac {
         CGFont::create_copy_from_variations(&font, &CFDictionary::from_CFType_pairs(&pairs)).ok()
     }
 
-    /// The axis values that give `face` the normalized `coords`, each found by halving its range.
-    fn values_at(face: &Face, coords: &Coords) -> Option<Vec<f64>> {
+    /// The axis values that give `face` the normalized `coords`: those of one of its styles, or found by halving the range.
+    pub(super) fn values_at(face: &Face, coords: &Coords) -> Option<Vec<f64>> {
         let mut values: Vec<f64> = face.axes.iter().map(|a| a.default).collect();
         for (i, axis) in face.axes.iter().enumerate() {
             let want = coords.get(i)?.to_f32();
@@ -131,6 +131,12 @@ mod mac {
                 *values.get_mut(i)? = v;
                 Some(face.coords(&values).get(i).map_or(0.0, |c| c.to_f32()))
             };
+            // One that a style of the font has is meant exactly: the system counts finer than `coords` do.
+            let named = face.instances.iter().filter_map(|n| n.coords.get(i).copied()).find(|v| at(*v) == Some(want));
+            if let Some(v) = named {
+                *values.get_mut(i)? = v;
+                continue;
+            }
             // The lowest and the highest value that give it: the middle of them.
             let mut edge = |past: fn(f32, f32) -> bool| {
                 let (mut low, mut high) = (axis.min, axis.max);
@@ -207,6 +213,22 @@ mod mac {
 mod tests {
     use figcraft_doc::TextData;
     use figcraft_geom::Affine;
+
+    /// The styles of a variable font are opened at their own axis values, whole or not.
+    #[test]
+    fn a_style_keeps_its_axis_values() {
+        let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFCompact.ttf") else { return };
+        let face = crate::fontdb::Face::from_bytes(crate::fontdb::FontBytes::Shared(std::sync::Arc::new(bytes)), 0, None, None).unwrap();
+        assert!(face.instances.iter().flat_map(|n| &n.coords).any(|v| v.fract() != 0.0));
+        // The font's own values have no coordinates: it is opened as it is for those.
+        let styles = face.instances.iter().map(|n| (n, face.coords(&n.coords))).filter(|(_, c)| !c.is_empty());
+        let mut found = 0;
+        for (style, coords) in styles {
+            assert_eq!(super::mac::values_at(&face, &coords).as_ref(), Some(&style.coords), "{}", style.name);
+            found += 1;
+        }
+        assert!(found > 1);
+    }
 
     /// A letter covers pixels while the system draws, on the baseline and nowhere else; none when it is off.
     #[test]
