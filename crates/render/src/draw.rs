@@ -1499,6 +1499,14 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         draw_content(ctx, pix, n, xf, depth, Surface::default());
         return;
     }
+    draw_in_a_layer(ctx, pix, n, xf, depth, (dev, view, tail));
+}
+
+/// The rest of [`draw_layer`] for a layer that needs pixels of its own: `dev` is where it paints, `tail` how much further its
+/// small shadows reach, and `view` what of that shows. (On its own, so layers nested in plain ones don't take the stack it needs.)
+fn draw_in_a_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, (dev, view, tail): (Rect, Rect, f64)) {
+    let id = n.id;
+    let (pw, ph) = (pix.width(), pix.height());
     // Isolated layer covering the node's paint bounds, clipped to the visible area + margin. Its
     // origin can be negative (inside the margin); the size counts from there, or a layer starting
     // above or left of the pixmap came out short by the margin (a band missing at its far edge).
@@ -3272,7 +3280,8 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), image: Image, xf: Affine
         return None;
     }
     let mut mask_px = Pixmap::new(w, h)?;
-    let ctx = &Ctx { masking: true, ..*ctx };
+    // It masks by what it looks like, selected or not: an outline drawn for the selection isn't part of that.
+    let ctx = &Ctx { masking: true, outlined: &[], ..*ctx };
     let mut m2 = m.clone();
     m2.is_mask = false;
     let mxf = xf * m2.transform;
@@ -3288,9 +3297,12 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), image: Image, xf: Affine
     } else if m2.effects.iter().any(Effect::shows) {
         // What the layer looks like masks, its blur and shadows too, however it would blend with what lies under it.
         m2.blend = BlendMode::Normal;
-        draw_layer(&Ctx { under: None, ..*ctx }, &mut mask_px, &m2, xf, depth + 1);
+        // It masks while an editor draws it as well.
+        let skip: Vec<_> = ctx.skip.iter().copied().filter(|id| *id != m.id).collect();
+        draw_layer(&Ctx { under: None, skip: &skip, ..*ctx }, &mut mask_px, &m2, xf, depth + 1);
     } else if needs_layer(&m2) {
         let paint = PixmapPaint { opacity: m2.opacity, ..Default::default() };
+        let _held = crate::layer_budget::Held::take(w, h, 1)?;
         if let Some(mut tmp) = Pixmap::new(w, h) {
             draw_content(ctx, &mut tmp, &m2, mxf, depth + 1, Surface::default());
             mask_px.draw_pixmap(0, 0, tmp.as_ref(), &paint, Transform::identity(), None);
@@ -3328,8 +3340,8 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeI
     // Only over the pixels the group can paint, not the whole pixmap.
     let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return };
     let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
-    // The mask (and its own layer), the content, and the pixels it goes onto.
-    let Some(_held) = crate::layer_budget::Held::take(w, h, 4) else { return };
+    // The mask's pixels. A layer of its own to draw it in is counted where that is made, and is gone again before the rest.
+    let Some(_mask) = crate::layer_budget::Held::take(w, h, 1) else { return };
     let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
     let m = ctx.doc.node(mask_id);
     let mask_px = match m {
@@ -3342,6 +3354,8 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeI
         None => Pixmap::new(w, h),
     };
     let Some(mask_px) = mask_px else { return };
+    // Its coverage, the content, and the pixels that goes onto.
+    let Some(_held) = crate::layer_budget::Held::take(w, h, 3) else { return };
     if ctx.system_edges && !ctx.casting && m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Vector && !m.show_mask) {
         // The system's graphics clip by an outline, each layer drawn inside on its own: one paint by what is left
         // of its cover, anything more (a group, a layer with shadows) as it comes out whole.
@@ -3444,19 +3458,30 @@ fn draw_cut_to(
     clip: Option<&BezPath>,
     draw: impl FnOnce(&Ctx, &mut Pixmap, Affine),
 ) {
-    if ctx.until.is_some_and(|u| !u.cuts(n.id)) {
-        draw(ctx, pix, xf);
-        return;
-    }
     let (pw, ph) = (pix.width(), pix.height());
     let dev = device_rect(xf, own);
     let Some(ir) = int_rect(dev, (pw, ph)) else { return };
     // A clip that takes in the whole pixmap cuts nothing off here (a frame larger than the view,
-    // or than the band or patch of it being drawn): the children draw as they are.
-    if own == n.local_rect() && clip_covers(n, xf, (pw, ph), ctx.system_edges) {
+    // or than the band or patch of it being drawn): the children draw as they are. So they do in one left open.
+    if ctx.until.is_some_and(|u| !u.cuts(n.id)) || own == n.local_rect() && clip_covers(n, xf, (pw, ph), ctx.system_edges) {
         draw(ctx, pix, xf);
         return;
     }
+    draw_through_a_clip(ctx, pix, (n, own), xf, clip, (dev, ir), draw);
+}
+
+/// The rest of [`draw_cut_to`] for a clip that cuts something off: of the pixels `ir` that its box takes in, which lies at `dev`.
+/// (On its own for the stack, as [`draw_in_a_layer`].)
+fn draw_through_a_clip(
+    ctx: &Ctx,
+    pix: &mut Pixmap,
+    (n, own): (&Node, Rect),
+    xf: Affine,
+    clip: Option<&BezPath>,
+    (dev, ir): (Rect, IntRect),
+    draw: impl FnOnce(&Ctx, &mut Pixmap, Affine),
+) {
+    let (pw, ph) = (pix.width(), pix.height());
     let Some(_held) = crate::layer_budget::Held::take(ir.width(), ir.height(), 1) else { return };
     let (lx, ly) = (ir.x(), ir.y());
     // The layer starts as what lies under it and goes back in its place through the clip:
