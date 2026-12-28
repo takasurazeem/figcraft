@@ -341,7 +341,7 @@ fn by_the_system(p: &Pixmap, sigma: f64, part: Option<Rect>, goes_on: bool) -> O
         let ((x0, x1), (y0, y1)) = crate::backdrop::pixels_of(p, part)?;
         picture.part = [x0, y0, x1 - x0 + 1, y1 - y0 + 1].map(|v| v as u32);
     }
-    (sigma > 0.1 && figcraft_text::system_ink()).then(|| figcraft_system_blur::numbers(picture, sigma, !goes_on))?
+    (sigma < 0.0 && figcraft_text::system_ink()).then(|| figcraft_system_blur::numbers(picture, sigma, !goes_on))?
 }
 
 fn blurred(p: &mut Pixmap, sigma: f64, part: Option<Rect>, (goes_on, half): (bool, bool), then: impl Fn([f32; 4]) -> [f32; 4] + Sync + Send) {
