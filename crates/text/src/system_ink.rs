@@ -172,12 +172,12 @@ mod mac {
         // Text that is turned, mirrored or stretched is drawn upright at its own size, in a context that is.
         let turned = turned || b != 0.0 || c != 0.0 || a <= 0.0 || (a - d).abs() >= 1e-9 * a;
         // Runs of one font and size, in order: of every other letter, and of those between, each on a picture of its own. Where
-        // two neighbours share a pixel the system shows the larger cover, not the one over the other. (Measured with a font of
-        // one weight. The letters of a variable font do lie over each other, so they are all in the first.)
+        // two neighbours share a pixel it shows the larger cover with some fonts ([`Face::larger_cover`]), but only once those are
+        // registered with it. All letters of any other are on the first: how they meet is up to the system.
         let mut runs: [Runs; 2] = Default::default();
         let mut last: [Option<(u32, Coords, f64)>; 2] = [None, None];
         for (i, g) in glyphs.iter().enumerate() {
-            let on = if g.face.axes.is_empty() { i % 2 } else { 0 };
+            let on = if g.face.larger_cover { i % 2 } else { 0 };
             let (Some(runs), Some(last)) = (runs.get_mut(on), last.get_mut(on)) else { continue };
             let own = Point::new(g.x, g.y);
             let (px, at) = if turned { (g.size, own) } else { (g.size * a, xf * own) };
@@ -244,7 +244,7 @@ mod tests {
         assert!(found > 1);
     }
 
-    /// Two letters that share pixels show the larger cover of the two there.
+    /// Two letters that share pixels show the larger cover of the two there, with fonts that do.
     #[test]
     fn neighbours_that_meet_show_the_larger_cover() {
         crate::scan_system_fonts();
@@ -254,7 +254,7 @@ mod tests {
         t.system_text = true;
         let l = crate::layout(&t, None, None);
         let glyphs: Vec<_> = l.glyphs.iter().collect();
-        let over = glyphs.iter().any(|g| !g.face.axes.is_empty());
+        let over = glyphs.iter().any(|g| !g.face.larger_cover);
         super::set_system_ink(true);
         let cover = |g: &[&crate::Glyph]| super::glyph_cover(g, (Affine::translate((4.3, 4.0)), false), (30, 24), (0, 0));
         let (Some(both), Some(one), Some(other)) = (cover(&glyphs), cover(&glyphs[..1]), cover(&glyphs[1..])) else { return };

@@ -202,7 +202,7 @@ fn an_emoji_is_scaled_from_the_picture_its_font_holds() {
 
 /// The system fills each letter by itself: where two cover the same part of a pixel, the second takes
 /// its share of what the first left. Drawn as one outline, two in one place are as dark as one. So they are in the system's own
-/// drawing of a font that isn't variable, which shows the larger cover of two neighbours.
+/// drawing of some fonts, which shows the larger cover of two neighbours.
 #[test]
 fn each_letter_is_filled_by_itself_on_a_page_the_system_draws() {
     let ink = |text: &str, system: bool| {
@@ -225,7 +225,7 @@ fn each_letter_is_filled_by_itself_on_a_page_the_system_draws() {
     let Some((layout, _)) = figcraft_text::layout_node(d.node(id).unwrap()).filter(|(l, _)| !l.to_path().elements().is_empty()) else {
         return; // No font.
     };
-    let larger = figcraft_text::system_ink() && layout.glyphs.iter().all(|g| g.face.axes.is_empty());
+    let larger = figcraft_text::system_ink() && layout.glyphs.iter().all(|g| g.face.larger_cover);
     assert!(ink("H", true) > ink("", true), "it is drawn");
     if larger {
         assert_eq!(ink("HH", true), ink("H", true), "the larger cover");

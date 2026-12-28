@@ -110,6 +110,9 @@ pub struct Face {
     /// latest load over earlier ones, and a built-in face over an installed one (#2888,
     /// [`Face::precedence`]).
     pub loaded: u32,
+    /// Where two neighbouring letters share a pixel, the system shows the larger cover, not one letter over the other. It does so
+    /// for TrueType outlines of other makers' fonts, however it opens those that come with it.
+    pub larger_cover: bool,
     pub upem: f64,
     /// Ascent and descent in font units, both positive.
     pub ascent: f64,
@@ -241,6 +244,7 @@ impl Face {
             style,
             index,
             loaded: 0,
+            larger_cover: has_table(b"glyf") && os2.as_ref().is_none_or(|t| t.ach_vend_id() != skrifa::Tag::new(b"APPL")),
             upem,
             ascent,
             descent,
@@ -1248,7 +1252,8 @@ impl FontDb {
         let entries = self.keep_local(key, display, entries, ask);
         for e in entries {
             let Some(bytes) = self.file_bytes(&e.path) else { continue };
-            if let Some(face) = Face::from_bytes(FontBytes::Shared(bytes), e.index, Some(display), Some(&e.style)) {
+            if let Some(mut face) = Face::from_bytes(FontBytes::Shared(bytes), e.index, Some(display), Some(&e.style)) {
+                face.larger_cover &= !comes_with_the_system(&e.path);
                 self.add(face);
                 self.loaded_files.insert((e.path, e.index));
             }
@@ -1632,7 +1637,8 @@ impl FontDb {
         }
         // In a collection, the face with its PostScript name.
         let index = faces_in(&bytes).into_iter().find(|f| f.3.is_some() && f.3 == e.postscript).map_or(0, |f| f.0);
-        let face = Face::from_bytes(FontBytes::Shared(Arc::new(bytes)), index, Some(&display), Some(&e.style))?;
+        let mut face = Face::from_bytes(FontBytes::Shared(Arc::new(bytes)), index, Some(&display), Some(&e.style))?;
+        face.larger_cover &= !comes_with_the_system(&e.path);
         self.add(face);
         Some(display)
     }
@@ -1690,6 +1696,11 @@ impl FontDb {
             self.pending.entry(k).or_insert(entry);
         }
     }
+}
+
+/// Whether the font file at `path` is one of macOS' own.
+fn comes_with_the_system(path: &std::path::Path) -> bool {
+    path.starts_with("/System/Library")
 }
 
 /// The folders this platform keeps installed and activated fonts in, walked by the font scan.

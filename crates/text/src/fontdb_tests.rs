@@ -875,3 +875,17 @@ fn a_variation_moves_points_by_parts_of_a_unit() {
     // Several, as one weight may happen to fall on whole units.
     assert!([510.0, 590.0, 700.0].into_iter().any(|w| parts(Some(w)) > 0));
 }
+
+/// Neighbouring letters show the larger cover in fonts of other makers with TrueType outlines, not in those of the system.
+#[test]
+fn the_larger_cover_goes_by_the_maker() {
+    let of = |path: &str| {
+        let bytes = std::fs::read(path).ok()?;
+        Some(Face::from_bytes(FontBytes::Shared(std::sync::Arc::new(bytes)), 0, None, None)?.larger_cover)
+    };
+    // Apple's own, wherever it is found.
+    assert_ne!(of("/System/Library/Fonts/SFNS.ttf"), Some(true));
+    // One that another maker lent to macOS counts by where it is.
+    assert!(comes_with_the_system(std::path::Path::new("/System/Library/Fonts/Supplemental/Verdana.ttf")));
+    assert!(!comes_with_the_system(std::path::Path::new("/Library/Fonts/Verdana.ttf")));
+}
