@@ -1070,7 +1070,7 @@ pub(crate) fn moved(p: &Pixmap, by: (f64, f64), back: bool) -> Option<Pixmap> {
 /// image's, what lies behind is moved onto them and the glass back, by the system's steps ([`crate::system_steps::Step`]), each
 /// softened by that.
 fn on_own_pixels(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, uncut, seen, exact, place, .. } = frame;
+    let EffectFrame { shape, back, size: (w, h), xf, uncut, seen, exact, place, .. } = frame;
     let own = figcraft_geom::transform_rect_bbox(xf, shape.0.bounding_box());
     if !exact || !(own.x0.is_finite() && own.y0.is_finite()) {
         return pulled(g, frame);
@@ -1085,31 +1085,11 @@ fn on_own_pixels(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
     let behind = moved(back, (-step.back.0, -step.back.1), true)?;
     let there = EffectFrame { back: &behind, xf: Affine::translate(shift) * xf, uncut: true, seen: seen.map(|r| r + shift), ..frame };
     let mut drawn = pulled(g, there)?;
-    // Nothing of it lies past the box there.
+    // Its edges go on past the box there: only the shape ends it, not the move.
     let (x, y) = (own.x0 + shift.x, own.y0 + shift.y);
     let (right, bottom) = ((own.x1 + shift.x - 1e-3).ceil(), (own.y1 + shift.y - 1e-3).ceil());
-    let within = |i: usize| {
-        let at = ((i % w as usize) as f64, (i / w as usize) as f64);
-        at.0 > x - 0.5 && at.1 > y - 0.5 && at.0 < right && at.1 < bottom
-    };
-    drawn.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate().filter(|(i, _)| !within(*i)).for_each(|(_, px)| *px = [0; 4]);
+    crate::backdrop::extend_from(&mut drawn, figcraft_geom::Rect::new(x.round(), y.round(), right, bottom));
     let mut drawn = moved(&drawn, by, false)?;
-    // Where it ends within a pixel, what lies behind shows in the rest of that.
-    let share = |i: usize, w: usize| {
-        let on = |i: Option<usize>, t: f64| i.filter(|i| within(*i)).map_or(0.0, |_| t);
-        let (left, up) = ((!i.is_multiple_of(w)).then(|| i - 1), i.checked_sub(w));
-        let row = |i: Option<usize>, left: Option<usize>| on(i, 1.0 - by.0) + on(left, by.0);
-        row(Some(i), left) * (1.0 - by.1) + row(up, up.zip(left).map(|(u, _)| u - 1)) * by.1
-    };
-    let (stride, pad) = (back.width() as usize, pad as usize);
-    for (i, px) in drawn.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let left = 1.0 - share(i, w as usize);
-        if left > 1e-3
-            && let Some(under) = back.data().as_chunks::<4>().0.get((i / w as usize + pad) * stride + i % w as usize + pad)
-        {
-            *px = std::array::from_fn(|k| (f64::from(px[k]) + f64::from(under[k]) * left).round().min(255.0) as u8);
-        }
-    }
     if !uncut {
         fx::mask_by(&mut drawn, &spread_alpha(std::slice::from_ref(shape), 0.0, xf, w, h, true)?, false);
     }

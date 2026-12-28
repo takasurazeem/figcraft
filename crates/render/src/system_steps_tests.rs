@@ -141,6 +141,31 @@ fn a_backdrop_is_blurred_on_the_layers_own_pixels() {
     }
 }
 
+/// What glass that pulls shows goes on past its box: only the share of the shape ends it in a row it covers a part of, not
+/// the move back as well.
+#[test]
+fn moved_glass_goes_on_past_its_edge() {
+    let at = |y: f64| {
+        let (mut d, page) = page();
+        boxed(&mut d, page, [0.0, 0.0, 80.0, 80.0], Color::BLACK);
+        boxed(&mut d, page, [38.0, 0.0, 4.0, 80.0], Color::WHITE);
+        let id = d.create(page, NodeKind::Rectangle, "Glass", 20.0, y, 40.0, 40.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        n.fills.clear();
+        let glass =
+            figcraft_doc::Glass { pull: true, depth: 2.0, refraction: 0.2, frost: 8.0, light_intensity: 0.0, ..figcraft_doc::Glass::default() };
+        n.effects = effect(EffectKind::Glass(glass));
+        let p = drawn(&d, page);
+        [20, 40].map(|y| f64::from(p.pixel(40, y).unwrap().red()))
+    };
+    for part in [0.25, 0.5, 0.75] {
+        let [edge, inside] = at(20.0 + part);
+        assert!(inside < 200.0, "it is soft: {inside}");
+        let want = 255.0 + (inside - 255.0) * (1.0 - part);
+        assert!((edge - want).abs() < 4.0, "{part}: {edge} for {want}");
+    }
+}
+
 /// A frame that clips and has a fill is finished before it is laid down: what adds up in it doesn't reach the page.
 #[test]
 fn a_filled_frame_that_clips_is_finished_on_its_own() {
