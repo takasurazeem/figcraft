@@ -115,3 +115,62 @@ fn sketch_imports_keep_to_no_system_fonts() {
     let fonts: Vec<String> = serde_json::from_value(lines[1]["result"].clone()).unwrap();
     assert_eq!(fonts, families(&["--no-system-fonts"], false), "the import didn't scan the system fonts");
 }
+
+/// A `.sketch` file with a text in `font`, which it carries.
+fn sketch_carrying(family: &str, font: &[u8]) -> Vec<u8> {
+    let postscript = format!("{family}-Regular").replace(' ', "");
+    let attributes = json!({
+        "MSAttributedStringFontAttribute": {"_class": "fontDescriptor", "attributes": {"name": postscript, "size": 14}},
+        "paragraphStyle": {"_class": "paragraphStyle", "alignment": 0},
+    });
+    let text = json!({
+        "_class": "text", "do_objectID": "T", "name": "T", "isVisible": true, "textBehaviour": 1,
+        "frame": {"_class": "rect", "x": 0, "y": 0, "width": 100, "height": 20},
+        "attributedString": {"_class": "attributedString", "string": "abc",
+            "attributes": [{"_class": "stringAttribute", "location": 0, "length": 3, "attributes": attributes}]},
+    });
+    let page = json!({"_class": "page", "do_objectID": "P", "name": "Page", "isVisible": true, "layers": [text],
+        "frame": {"_class": "rect", "x": 0, "y": 0, "width": 0, "height": 0}});
+    let document = json!({
+        "_class": "document", "do_objectID": "DOC", "currentPageIndex": 0,
+        "pages": [{"_class": "MSJSONFileReference", "_ref_class": "MSImmutablePage", "_ref": "pages/P"}],
+        "fontReferences": [{"_class": "fontReference", "fontFamilyName": family, "options": 3, "fontData": {"_ref": "fonts/one"}}],
+    });
+    let meta = json!({"app": "com.bohemiancoding.sketch3", "appVersion": "2026.1", "version": 196, "compatibilityVersion": 99});
+    let [document, meta, page] = [document, meta, page].map(|v| v.to_string().into_bytes());
+    figcraft_format::zip_files([
+        ("document.json", document.as_slice()),
+        ("meta.json", meta.as_slice()),
+        ("pages/P.json", page.as_slice()),
+        ("fonts/one", font),
+    ])
+    .unwrap()
+}
+
+/// A file converted from one that carries its fonts opens in them in a run of its own, by what it recorded and what the first
+/// run kept; with those gone, opening it names what it misses.
+#[test]
+fn a_converted_file_finds_the_fonts_its_source_carried() {
+    let dir = std::env::temp_dir().join(format!("figcraft-cli-kept-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let family = "FigCraft Carried Sans";
+    let font = figcraft_engine::fonts::synthetic_font_version(family, "Regular", Some("Version 3.1"), &['a', 'b', 'c']);
+    std::fs::write(dir.join("in.sketch"), sketch_carrying(family, &font)).unwrap();
+    std::fs::write(dir.join("used.json"), r#"[{"command": "text.usedFonts"}]"#).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_figcraft-cli"));
+        let out = c.current_dir(&dir).env("FIGCRAFT_CONFIG_DIR", dir.join("settings")).env("CRAFT_FLAGS", "-AI-MCP").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["convert", "in.sketch", "saved.figcraft"]);
+    let match_of = || {
+        let line = run(&["run", "used.json", "--in", "saved.figcraft"]);
+        let v: serde_json::Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        v["result"]["fonts"].as_array().unwrap().iter().find(|f| f["family"] == family).unwrap()["match"].as_str().unwrap().to_string()
+    };
+    assert_eq!(match_of(), "exact");
+    std::fs::remove_dir_all(dir.join("settings").join(figcraft_engine::fonts::kept::FOLDER)).unwrap();
+    assert_eq!(match_of(), "missing");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

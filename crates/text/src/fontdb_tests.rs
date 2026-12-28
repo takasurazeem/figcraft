@@ -391,7 +391,9 @@ fn font_bytes_load_into_the_db() {
             let db = db().read().unwrap();
             families
                 .iter()
-                .map(|family| db.faces.iter().filter(|face| face.loaded > 0 && face.family.eq_ignore_ascii_case(family)).count())
+                .map(|family| {
+                    db.faces.iter().filter(|face| face.loaded.load(Ordering::Relaxed) > 0 && face.family.eq_ignore_ascii_case(family)).count()
+                })
                 .collect::<Vec<_>>()
         };
         let faces = loaded_faces();

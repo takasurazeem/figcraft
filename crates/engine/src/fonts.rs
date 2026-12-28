@@ -840,6 +840,12 @@ pub fn specs() -> Vec<CommandSpec> {
 /// and nothing else, for tests that need fonts with known characters on every machine.
 #[cfg(any(test, feature = "test-support"))]
 pub fn synthetic_font(family: &str, style: &str, chars: &[char]) -> Vec<u8> {
+    synthetic_font_version(family, style, None, chars)
+}
+
+/// [`synthetic_font`] that says which `version` it is.
+#[cfg(any(test, feature = "test-support"))]
+pub fn synthetic_font_version(family: &str, style: &str, version: Option<&str>, chars: &[char]) -> Vec<u8> {
     let mut chars = chars.to_vec();
     chars.sort_unstable(); // cmap groups go in order
     let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
@@ -885,7 +891,9 @@ pub fn synthetic_font(family: &str, style: &str, chars: &[char]) -> Vec<u8> {
             be32(&mut cmap, x);
         }
     }
-    let strings = [(1u16, family.to_string()), (2, style.to_string()), (6, format!("{family}-{style}").replace(' ', ""))];
+    let mut strings = vec![(1u16, family.to_string()), (2, style.to_string())];
+    strings.extend(version.map(|v| (5, v.to_string())));
+    strings.push((6, format!("{family}-{style}").replace(' ', "")));
     let mut name = Vec::new();
     for x in [0u16, strings.len() as u16, 6 + 12 * strings.len() as u16] {
         be16(&mut name, x);
@@ -933,10 +941,13 @@ pub fn synthetic_font(family: &str, style: &str, chars: &[char]) -> Vec<u8> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod download;
+pub mod kept;
 pub mod record;
 pub mod replace;
 pub use record::{FontMatch, UsedFont, record, used};
 
+#[cfg(test)]
+mod kept_tests;
 #[cfg(test)]
 mod record_tests;
 #[cfg(test)]

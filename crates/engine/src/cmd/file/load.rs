@@ -13,6 +13,7 @@ pub(crate) fn recovered(path: &str) -> Result<(DocState, usize)> {
 pub(crate) fn recovered_from(bytes: &[u8]) -> Result<(DocState, usize)> {
     let loaded = figcraft_format::load_bytes_with_versions(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
     let left_out = loaded.images_past_budget;
+    crate::fonts::kept::bring_back(&loaded.doc);
     Ok((DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved(), left_out))
 }
 
@@ -89,6 +90,7 @@ pub(super) fn load_path_with_budget(path: &str, variables: Option<&Value>, highe
         let notes = crate::components::break_component_cycles(&mut loaded.doc);
         loaded.issues.extend(notes);
         crate::library::resolve_links(&mut loaded.doc, path);
+        crate::fonts::kept::bring_back(&loaded.doc);
         return Ok((loaded, false, false));
     }
     let bytes = read(path)?;
@@ -182,6 +184,7 @@ fn load_any(
             if loaded.doc.name.is_empty() || loaded.doc.name == "Untitled" {
                 loaded.doc.name = file_stem(name_hint);
             }
+            crate::fonts::kept::bring_back(&loaded.doc);
             Ok((loaded, false, false))
         }
     }
@@ -195,16 +198,25 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
     // The import and what follows read the installed fonts: the system's must be known first (the
     // desktop app scans them in the background; this waits for that scan).
     figcraft_text::fontdb::scan_system_fonts();
-    // The fonts the file carries, for this session: they come before installed ones of their name.
+    // The fonts the file carries, for this session: they come before installed ones of their name. They are kept for the
+    // files saved from it, which can't carry them.
+    let mut kept = false;
     if !std::env::var("FIGCRAFT_SKETCH_FONTS").is_ok_and(|v| matches!(v.as_str(), "0" | "off")) {
+        kept = true;
         for font in figcraft_format::sketch::embedded_fonts(bytes) {
+            kept &= crate::fonts::kept::keep(&font);
             figcraft_text::load_font_bytes(font);
         }
     }
     let fonts: figcraft_format::sketch::FontLookup = Box::new(figcraft_text::fontdb::postscript_face);
     let widths: figcraft_format::sketch::TextWidth = Box::new(sketch_text_width);
     let r = figcraft_format::sketch::try_import_measured(bytes, name, Some(fonts), Some(widths))?;
-    Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
+    Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, mut warnings)| {
+        if kept {
+            warnings
+                .iter_mut()
+                .for_each(|w| *w = w.replace(figcraft_format::sketch::UNTIL_CLOSED, "and kept on this computer for files saved from it"));
+        }
         match_font_families(&mut doc);
         platform_tracking(&mut doc);
         sketch_line_heights(&mut doc);

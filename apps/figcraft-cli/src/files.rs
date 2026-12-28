@@ -147,6 +147,13 @@ fn notes(out: &str, warnings: Vec<String>, strict: bool, io: &mut Io) -> CliResu
 /// the format would leave something out.
 pub fn write_doc(doc: &Document, page: NodeId, out: &str, strict: bool, io: &mut Io) -> CliResult<()> {
     let e = ext(out);
+    // The fonts it is set in, as a save records them.
+    let recorded = matches!(e.as_str(), "figcraft" | "json").then(|| {
+        let mut doc = doc.clone();
+        figcraft_engine::fonts::record(&mut doc);
+        doc
+    });
+    let doc = recorded.as_ref().unwrap_or(doc);
     if e == "figcraft" {
         if let Some(dir) = Path::new(out).parent().filter(|d| !d.as_os_str().is_empty()) {
             figcraft_engine::file_access::create_dir_all(dir).map_err(|e| CliError::Failed(e.to_string()))?;

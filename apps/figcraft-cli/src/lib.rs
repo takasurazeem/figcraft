@@ -86,6 +86,8 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
         _ => None,
     };
     if !cli.no_system_fonts {
+        // Fonts that came inside imported files, where the desktop app keeps them.
+        figcraft_engine::fonts::kept::use_dir(live::settings_dir().map(|d| d.join(figcraft_engine::fonts::kept::FOLDER)));
         // Text lays out with the installed fonts, like the desktop app, so headless renders and
         // auto layout sizes match what users see.
         figcraft_text::scan_system_fonts_on_demand();

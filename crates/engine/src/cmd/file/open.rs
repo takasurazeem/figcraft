@@ -158,6 +158,15 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
             more => format!("{}: {} problems were repaired or left out while opening it, e.g. {}", file_stem(&path), more.len(), more[0]),
         });
     }
+    let fonts = if native { crate::fonts::kept::differences(&loaded.doc) } else { Vec::new() };
+    if let Some(told) = crate::fonts::kept::told(&fonts) {
+        s.message = Some(
+            s.message
+                .take()
+                .filter(|_| !loaded.issues.is_empty())
+                .map_or_else(|| format!("{}: {told}", file_stem(&path)), |m| format!("{m}. {told}")),
+        );
+    }
     let summary = import_summary(&loaded.doc);
     let images_left_out = if native { loaded.images_past_budget } else { 0 };
     let mut ds = DocState::new(loaded.doc, native.then(|| path.clone()))
@@ -170,6 +179,9 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     s.restore_view();
     let mut out = json!({"index": s.active, "summary": summary});
     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
+    if !fonts.is_empty() {
+        out["fontWarnings"] = json!(fonts);
+    }
     if retryable {
         out["retryWithHigherFigLimits"] = json!(true);
     }
@@ -366,11 +378,15 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
         refuse_incomplete(&loaded)?;
     }
     let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
+    let fonts = if warnings { Vec::new() } else { crate::fonts::kept::differences(&loaded.doc) };
     let summary = import_summary(&loaded.doc);
     s.docs.push(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches));
     s.active = s.docs.len() - 1;
     let mut out = json!({"index": s.active, "summary": summary});
     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
+    if !fonts.is_empty() {
+        out["fontWarnings"] = json!(fonts);
+    }
     if retryable {
         out["retryWithHigherFigLimits"] = json!(true);
     }

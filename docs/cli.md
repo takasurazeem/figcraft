@@ -107,6 +107,16 @@ macOS system font it names: Apple's symbols are private-use characters (U+100000
 such as SF Compact may lack. They draw only where such a face is available to the process; with
 `--no-system-fonts`, or on a system without it, they stay missing glyphs.
 
+A `.sketch` file can carry its fonts; a `.figcraft` file never does. The fonts such a file brings are
+kept on this computer, each once, in the `Kept fonts` folder of FigCraft's settings folder (macOS:
+`~/Library/Application Support/FigCraft/Kept fonts`; Windows: `%APPDATA%\FigCraft\Kept fonts`; else
+`~/.config/FigCraft/Kept fonts`), which the desktop app and this tool share. A `.figcraft` file saved
+or converted from it records each font's PostScript name and version, and opens in the kept ones when
+those aren't installed. `file.open` returns `fontWarnings` for the fonts that are neither. Delete the
+folder to free the space; opening the `.sketch` file again keeps its fonts again. Nothing is kept or
+looked up with `--no-system-fonts`, without a settings folder (`FIGCRAFT_CONFIG_DIR` set empty) or,
+for what a `.sketch` file carries, with `FIGCRAFT_SKETCH_FONTS=0`.
+
 On Linux and other Unix systems except macOS, user fonts are read from
 `$XDG_DATA_HOME/fonts`, or `$HOME/.local/share/fonts` when `XDG_DATA_HOME` is unset,
 empty or relative. The legacy `$HOME/.fonts` directory is also scanned.

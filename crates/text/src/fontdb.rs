@@ -109,7 +109,7 @@ pub struct Face {
     /// ([`FontDb::add_loaded`]). A loaded face wins over any other of its family and style, the
     /// latest load over earlier ones, and a built-in face over an installed one (#2888,
     /// [`Face::precedence`]).
-    pub loaded: u32,
+    pub loaded: AtomicU32,
     /// Where two neighbouring letters share a pixel, the system shows the larger cover, not one letter over the other. It does so
     /// for TrueType outlines of other makers' fonts, however it opens those that come with it.
     pub larger_cover: bool,
@@ -243,7 +243,7 @@ impl Face {
             family,
             style,
             index,
-            loaded: 0,
+            loaded: AtomicU32::new(0),
             larger_cover: has_table(b"glyf") && os2.as_ref().is_none_or(|t| t.ach_vend_id() != skrifa::Tag::new(b"APPL")),
             upem,
             ascent,
@@ -279,7 +279,7 @@ impl Face {
     /// installed version must not silently change bundled metrics on another computer (#2888);
     /// `text.loadFont` can still explicitly choose that version (#2092).
     fn precedence(&self) -> (u32, bool) {
-        (self.loaded, matches!(self.bytes, FontBytes::Static(_)))
+        (self.loaded.load(Ordering::Relaxed), matches!(self.bytes, FontBytes::Static(_)))
     }
 
     /// Whether the face's GSUB or GPOS table has feature `tag` (e.g. `b"smcp"`, `b"kern"`).
@@ -765,8 +765,8 @@ pub struct FontDb {
     pending: BTreeMap<String, (String, Vec<Pending>)>,
     /// System faces read from disk (file, face index), so a rescan only offers new ones.
     loaded_files: std::collections::BTreeSet<(std::path::PathBuf, u32)>,
-    /// Font files added as bytes (hash and length → families), so loading one again adds nothing.
-    loaded_bytes: std::collections::HashMap<(u64, usize), Vec<String>>,
+    /// Font files added as bytes (hash and length → their faces), so loading one again adds nothing.
+    loaded_bytes: std::collections::HashMap<(u64, usize), Vec<Arc<Face>>>,
     /// Loads so far ([`Face::loaded`]).
     load_seq: u32,
     system_scanned: bool,
@@ -940,8 +940,22 @@ impl FontDb {
     /// of its family and style, and over those loaded before it.
     pub fn add_loaded(&mut self, mut face: Face) -> Arc<Face> {
         self.load_seq += 1;
-        face.loaded = self.load_seq;
+        *face.loaded.get_mut() = self.load_seq;
         self.add(face)
+    }
+
+    /// Puts `faces`, added with [`add_loaded`](Self::add_loaded), before those loaded since. Whether any of those were.
+    fn load_again(&mut self, faces: &[Arc<Face>]) -> bool {
+        let latest = faces.iter().map(|f| f.loaded.load(Ordering::Relaxed)).max();
+        if latest.is_none_or(|l| l == self.load_seq) {
+            return false;
+        }
+        for face in faces {
+            self.load_seq += 1;
+            face.loaded.store(self.load_seq, Ordering::Relaxed);
+        }
+        self.generation += 1;
+        true
     }
 
     /// Add font file bytes (all faces of a collection). Returns the faces added.
@@ -1302,7 +1316,7 @@ impl FontDb {
 
     /// The faces loaded explicitly: a document's own fonts.
     pub fn own_faces(&self) -> Vec<Arc<Face>> {
-        self.faces.iter().filter(|f| f.loaded > 0).cloned().collect()
+        self.faces.iter().filter(|f| f.loaded.load(Ordering::Relaxed) > 0).cloned().collect()
     }
 
     /// The other loaded faces of the family and style of `face`, the one that ranks first before the
@@ -2165,25 +2179,47 @@ pub fn rescan_system_fonts() -> Rescan {
 
 /// Load font file bytes (every face of a collection) into the global db, for a font that isn't
 /// installed. Returns the families of its faces (none: not a font file); the same file again
-/// returns them without adding its faces twice.
+/// returns them without adding its faces twice, and has them win over those loaded since.
 pub fn load_font_bytes(bytes: Vec<u8>) -> Vec<String> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     let key = (h.finish(), bytes.len());
     let mut db = db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(families) = db.loaded_bytes.get(&key) {
-        return families.clone();
-    }
-    let faces = db.add_bytes_with(bytes, true);
-    let mut families: Vec<String> = faces.iter().map(|f| f.family.clone()).collect();
-    families.dedup();
-    if !families.is_empty() {
-        db.loaded_bytes.insert(key, families.clone());
-        drop(db);
+    let known = db.loaded_bytes.get(&key).cloned();
+    let changed;
+    let faces = if let Some(faces) = known {
+        changed = db.load_again(&faces);
+        faces
+    } else {
+        let faces = db.add_bytes_with(bytes, true);
+        changed = !faces.is_empty();
+        if changed {
+            db.loaded_bytes.insert(key, faces.clone());
+        }
+        faces
+    };
+    drop(db);
+    if changed {
         crate::clear_layout_cache();
     }
+    let mut families: Vec<String> = faces.iter().map(|f| f.family.clone()).collect();
+    families.dedup();
     families
+}
+
+/// The faces of font file `bytes` and the named instances of its variable ones, as [`face_identity`] tells them once it is
+/// loaded (none: not a font file). It isn't loaded.
+pub fn font_file_identities(bytes: &[u8]) -> Vec<FaceIdentity> {
+    let faces = FontDb::default().add_bytes(bytes.to_vec());
+    let names = |f: &Arc<Face>| {
+        let postscripts = std::iter::once(f.postscript.clone()).chain(f.instances.iter().map(|i| i.postscript.clone()));
+        postscripts.map(|postscript| FaceIdentity { postscript, version: f.version.clone() }).collect::<Vec<_>>()
+    };
+    let mut all: Vec<FaceIdentity> = faces.iter().flat_map(names).filter(|i| i.postscript.is_some() && i.version.is_some()).collect();
+    all.sort_by(|a, b| (&a.postscript, &a.version).cmp(&(&b.postscript, &b.version)));
+    all.dedup();
+    all
 }
 
 /// Offer the fonts installed on this computer that the browser named ([`LocalFont`]): they join

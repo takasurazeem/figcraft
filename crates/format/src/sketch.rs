@@ -128,6 +128,9 @@ fn import_parts(
     Ok((doc, warnings))
 }
 
+/// How long the fonts a file carries are used, as [`embedded_notes`] says it: an app that keeps them says so instead.
+pub const UNTIL_CLOSED: &str = "until FigCraft closes";
+
 /// The notes about fonts the file carries (Sketch 7x and newer can embed them, as `fontReferences`
 /// with `fontData`). Those that may be embedded are used while the app runs ([`embedded_fonts`]); a
 /// `.figcraft` document can't carry them, so a saved copy shows installed ones.
@@ -144,9 +147,7 @@ fn embedded_notes(document: &Value) -> Vec<String> {
     };
     let list = |families: BTreeSet<String>| (!families.is_empty()).then(|| families.into_iter().collect::<Vec<_>>().join(", "));
     let used = list(families(true)).map(|l| {
-        format!(
-            "the file's embedded fonts ({l}) are used until FigCraft closes; a saved copy can't carry them: install them to see its text as designed"
-        )
+        format!("the file's embedded fonts ({l}) are used {UNTIL_CLOSED}; a saved copy can't carry them: install them to see its text as designed")
     });
     let not =
         list(families(false)).map(|l| format!("the file has embedded fonts FigCraft doesn't use ({l}); install them to see the text as designed"));

@@ -503,6 +503,8 @@ fn main() -> eframe::Result {
     // Initialise the interface language before opening files, as startup can now show an import
     // report or retry prompt just like File > Open.
     figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
+    // Fonts that come inside imported files are kept with the user's settings.
+    figcraft_engine::fonts::kept::use_dir(services::config_dir().map(|d| d.join(figcraft_engine::fonts::kept::FOLDER)));
     let mut fig = FigApp::new(session, Box::new(svc));
     open_startup_files(&mut fig, &args.files);
     let session = &mut fig.session;
