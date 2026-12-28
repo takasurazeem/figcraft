@@ -201,7 +201,8 @@ fn an_emoji_is_scaled_from_the_picture_its_font_holds() {
 }
 
 /// The system fills each letter by itself: where two cover the same part of a pixel, the second takes
-/// its share of what the first left. Drawn as one outline, two in one place are as dark as one.
+/// its share of what the first left. Drawn as one outline, two in one place are as dark as one. So they are in the system's own
+/// drawing of a font that isn't variable, which shows the larger cover of two neighbours.
 #[test]
 fn each_letter_is_filled_by_itself_on_a_page_the_system_draws() {
     let ink = |text: &str, system: bool| {
@@ -221,11 +222,16 @@ fn each_letter_is_filled_by_itself_on_a_page_the_system_draws() {
         pix.pixels().iter().map(|c| 255 - u64::from(c.red())).sum::<u64>()
     };
     let (d, _, id) = scene(41.0, 20.0, |_, _| {});
-    if figcraft_text::layout_node(d.node(id).unwrap()).is_none_or(|(l, _)| l.to_path().elements().is_empty()) {
+    let Some((layout, _)) = figcraft_text::layout_node(d.node(id).unwrap()).filter(|(l, _)| !l.to_path().elements().is_empty()) else {
         return; // No font.
-    }
+    };
+    let larger = figcraft_text::system_ink() && layout.glyphs.iter().all(|g| g.face.axes.is_empty());
     assert!(ink("H", true) > ink("", true), "it is drawn");
-    assert!(ink("HH", true) > ink("H", true), "the edges are drawn twice");
+    if larger {
+        assert_eq!(ink("HH", true), ink("H", true), "the larger cover");
+    } else {
+        assert!(ink("HH", true) > ink("H", true), "the edges are drawn twice");
+    }
     assert_eq!(ink("HH", false), ink("H", false), "one outline");
 }
 

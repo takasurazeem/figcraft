@@ -159,6 +159,9 @@ mod mac {
         Some(values)
     }
 
+    /// Letters of one font and size after each other, and where they start.
+    type Runs = Vec<(CGFont, f64, Vec<u16>, Vec<CGPoint>)>;
+
     pub fn cover(glyphs: &[&Glyph], (xf, turned): (Affine, bool), size: (usize, usize), (skip, foot): (usize, usize)) -> Option<Vec<u8>> {
         let xf = Affine::translate((skip as f64, 0.0)) * xf;
         let (width, height) = (skip + size.0, foot + size.1);
@@ -168,10 +171,14 @@ mod mac {
         }
         // Text that is turned, mirrored or stretched is drawn upright at its own size, in a context that is.
         let turned = turned || b != 0.0 || c != 0.0 || a <= 0.0 || (a - d).abs() >= 1e-9 * a;
-        // Runs of one font and size, in order.
-        let mut runs: Vec<(CGFont, f64, Vec<u16>, Vec<CGPoint>)> = Vec::new();
-        let mut last: Option<(u32, Coords, f64)> = None;
-        for g in glyphs {
+        // Runs of one font and size, in order: of every other letter, and of those between, each on a picture of its own. Where
+        // two neighbours share a pixel the system shows the larger cover, not the one over the other. (Measured with a font of
+        // one weight. The letters of a variable font do lie over each other, so they are all in the first.)
+        let mut runs: [Runs; 2] = Default::default();
+        let mut last: [Option<(u32, Coords, f64)>; 2] = [None, None];
+        for (i, g) in glyphs.iter().enumerate() {
+            let on = if g.face.axes.is_empty() { i % 2 } else { 0 };
+            let (Some(runs), Some(last)) = (runs.get_mut(on), last.get_mut(on)) else { continue };
             let own = Point::new(g.x, g.y);
             let (px, at) = if turned { (g.size, own) } else { (g.size * a, xf * own) };
             let gid = u16::try_from(g.gid).ok()?;
@@ -181,30 +188,37 @@ mod mac {
             let key = (g.face.id, g.coords.clone(), px);
             if last.as_ref() != Some(&key) {
                 runs.push((font(&g.face, &g.coords)?, px, Vec::new(), Vec::new()));
-                last = Some(key);
+                *last = Some(key);
             }
             if let Some(run) = runs.last_mut() {
                 run.2.push(gid);
                 run.3.push(CGPoint::new(at.x, if turned { -at.y } else { height as f64 - (at.y - NOISE) }));
             }
         }
-        let mut ctx = CGContext::create_bitmap_context(None, width, height, 8, width, &CGColorSpace::create_device_gray(), kCGImageAlphaNone);
-        ctx.set_should_smooth_fonts(false);
-        ctx.set_allows_font_smoothing(false);
-        ctx.set_gray_fill_color(1.0, 1.0);
-        if turned {
-            ctx.set_should_subpixel_quantize_fonts(false);
-            ctx.set_allows_font_subpixel_quantization(false);
-            let [a, b, c, d, x, y] = xf.as_coeffs();
-            // A turn all the way round leaves a hair in the matrix, and the system fits no letter to the pixels in such.
-            let b = if b == 0.0 && c == 0.0 { HAIR_OF_A_TURN } else { b };
-            ctx.concat_ctm(CGAffineTransform::new(a, -b, -c, d, x, height as f64 - y));
+        let drawn = |runs: &Runs| {
+            let mut ctx = CGContext::create_bitmap_context(None, width, height, 8, width, &CGColorSpace::create_device_gray(), kCGImageAlphaNone);
+            ctx.set_should_smooth_fonts(false);
+            ctx.set_allows_font_smoothing(false);
+            ctx.set_gray_fill_color(1.0, 1.0);
+            if turned {
+                ctx.set_should_subpixel_quantize_fonts(false);
+                ctx.set_allows_font_subpixel_quantization(false);
+                let [a, b, c, d, x, y] = xf.as_coeffs();
+                // A turn all the way round leaves a hair in the matrix, and the system fits no letter to the pixels in such.
+                let b = if b == 0.0 && c == 0.0 { HAIR_OF_A_TURN } else { b };
+                ctx.concat_ctm(CGAffineTransform::new(a, -b, -c, d, x, height as f64 - y));
+            }
+            for (font, px, ids, at) in runs {
+                core_text::font::new_from_CGFont(font, *px).draw_glyphs(ids, at, ctx.clone());
+            }
+            ctx.flush();
+            Some(ctx.data().to_vec()).filter(|d| d.len() == width * height)
+        };
+        let [first, between] = &runs;
+        let mut levels = drawn(first)?;
+        if !between.is_empty() {
+            levels.iter_mut().zip(drawn(between)?).for_each(|(a, b)| *a = b.max(*a));
         }
-        for (font, px, ids, at) in &runs {
-            core_text::font::new_from_CGFont(font, *px).draw_glyphs(ids, at, ctx.clone());
-        }
-        ctx.flush();
-        let levels = Some(ctx.data()).filter(|d| d.len() == width * height)?;
         Some(levels.chunks_exact(width).take(size.1).flat_map(|row| row.iter().skip(skip).copied()).collect())
     }
 }
@@ -228,6 +242,24 @@ mod tests {
             found += 1;
         }
         assert!(found > 1);
+    }
+
+    /// Two letters that share pixels show the larger cover of the two there.
+    #[test]
+    fn neighbours_that_meet_show_the_larger_cover() {
+        crate::scan_system_fonts();
+        let mut t = TextData::new("rr");
+        t.style.font_size = 11.0;
+        t.style.letter_spacing = figcraft_doc::LetterSpacing::Pixels(-2.0);
+        t.system_text = true;
+        let l = crate::layout(&t, None, None);
+        let glyphs: Vec<_> = l.glyphs.iter().collect();
+        let over = glyphs.iter().any(|g| !g.face.axes.is_empty());
+        super::set_system_ink(true);
+        let cover = |g: &[&crate::Glyph]| super::glyph_cover(g, (Affine::translate((4.3, 4.0)), false), (30, 24), (0, 0));
+        let (Some(both), Some(one), Some(other)) = (cover(&glyphs), cover(&glyphs[..1]), cover(&glyphs[1..])) else { return };
+        assert!(one.iter().zip(&other).any(|(a, b)| *a > 0 && *b > 0));
+        assert!(over || both.iter().zip(one.iter().zip(&other)).all(|(c, (a, b))| c == a.max(b)));
     }
 
     /// A letter covers pixels while the system draws, on the baseline and nowhere else; none when it is off.
