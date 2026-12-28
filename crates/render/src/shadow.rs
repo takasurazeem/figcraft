@@ -381,6 +381,22 @@ fn spread_by(outlines: &[Outline], spread: f64, xf: Affine, (w, h): (u32, u32), 
         draw(&mut p, Exact { on, ..Exact::new(&tp, &grown, xf) }, &fill, *rule, t, true);
         return Some(p);
     }
+    // Any other outline, too, is grown or shrunk once, and what comes out covers its own area: a pixel that the shape and
+    // the band round it share isn't covered by one over the other.
+    let px = xf.determinant().abs().sqrt();
+    if system
+        && spread != 0.0
+        && px.is_finite()
+        && spread.abs() * px < MAX_SPREAD_PX
+        && let Some(grown) = outlines.iter().map(|o| moved_out(o, spread, px)).collect::<Option<Vec<_>>>()
+    {
+        for grown in &grown {
+            if let Some(tp) = ts_path(grown) {
+                draw(&mut p, Exact { on, ..Exact::new(&tp, grown, xf) }, &fill, FillRule::EvenOdd, t, true);
+            }
+        }
+        return Some(p);
+    }
     for (path, rule) in outlines {
         if let Some(tp) = ts_path(path) {
             draw(&mut p, Exact { on, ..Exact::new(&tp, path, xf) }, &fill, *rule, t, system);
@@ -402,6 +418,36 @@ fn spread_by(outlines: &[Outline], spread: f64, xf: Affine, (w, h): (u32, u32), 
         }
     }
     Some(p)
+}
+
+/// The outline with its edge moved out by `by` local units (in, where that is negative), as one to fill even-odd, fine enough for
+/// `px` pixels to a unit. `None` where it is too complex.
+fn moved_out((path, rule): &Outline, by: f64, px: f64) -> Option<BezPath> {
+    /// How much finer than for a stroke its curves are cut up.
+    const FINER: f32 = 16.0;
+    let res = 2f32.powi((px as f32).log2().ceil().clamp(-8.0, 8.0) as i32) * FINER;
+    let band = band(path, *rule, by.abs(), by < 0.0, res)?;
+    let round = figcraft_pathops::simplify(&bez(&band)).ok()?;
+    let own = figcraft_pathops::simplify_with_rule(path, *rule == FillRule::EvenOdd).ok()?;
+    let op = if by < 0.0 { BoolOp::Subtract } else { BoolOp::Union };
+    crate::boolean::fold_cached(&[(own, BoolOp::Union), (round, op)])
+}
+
+/// `path` as a path of the geometry's own.
+fn bez(path: &tiny_skia::Path) -> BezPath {
+    use tiny_skia::PathSegment;
+    let at = |p: tiny_skia::Point| figcraft_geom::Point::new(p.x.into(), p.y.into());
+    let mut out = BezPath::new();
+    for s in path.segments() {
+        match s {
+            PathSegment::MoveTo(p) => out.move_to(at(p)),
+            PathSegment::LineTo(p) => out.line_to(at(p)),
+            PathSegment::QuadTo(c, p) => out.quad_to(at(c), at(p)),
+            PathSegment::CubicTo(a, b, p) => out.curve_to(at(a), at(b), at(p)),
+            PathSegment::Close => out.close_path(),
+        }
+    }
+    out
 }
 
 /// A device distance as a whole pixel offset (non-finite → 0, capped).
@@ -1031,6 +1077,22 @@ pub fn outline_drop_shadow(
 #[cfg(test)]
 mod hole_tests {
     use super::*;
+
+    /// Any outline is grown once where the system draws it: no pixel along its own edge, now inside, is left short of whole, and
+    /// one at the new edge has the share that covers.
+    #[test]
+    fn a_grown_outline_has_no_seam() {
+        // An L, its sides three tenths into a pixel, grown by a half.
+        let path = BezPath::from_svg("M10.3 10.3 H20.3 V20.3 H30.3 V30.3 H10.3 Z").unwrap();
+        let of = |by: f64| cast_alpha(&[(path.clone(), FillRule::Winding)], by, Affine::IDENTITY, 40, 40, System::from(true), false).unwrap();
+        let alpha = |p: &Pixmap, x, y| p.pixel(x, y).unwrap().alpha();
+        let grown = of(0.5);
+        assert!((10..30).all(|y| alpha(&grown, 10, y) == 255 && alpha(&grown, 11, y) == 255), "{}", alpha(&grown, 10, 15));
+        // It ends at 9.8 and 20.8.
+        assert!(alpha(&grown, 9, 15).abs_diff(51) <= 2 && alpha(&grown, 20, 15).abs_diff(204) <= 2);
+        let shrunk = of(-0.5);
+        assert!(alpha(&shrunk, 10, 15).abs_diff(51) <= 2 && alpha(&shrunk, 19, 15).abs_diff(204) <= 2);
+    }
 
     /// A shape with a pointed hole grows by as much over it as beside it: the hole's point doesn't come out at the top.
     #[test]
