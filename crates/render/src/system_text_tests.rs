@@ -192,7 +192,7 @@ fn an_emoji_is_scaled_from_the_picture_its_font_holds() {
     };
     let picture = tiny_skia::PixmapRef::from_bytes(&held.rgba, held.width, held.height).unwrap().to_owned();
     let area = tiny_skia::IntRect::from_xywh(0, 0, 100, 100).unwrap();
-    let want = crate::resample::system(&picture, draw::ts_transform(place), area, area.to_rect(), false).unwrap();
+    let want = crate::resample::system(&picture, draw::ts_transform(place), area, area.to_rect(), crate::resample::Edge::Shared).unwrap();
     let opts = Options { lod: false, background: Some(Color::TRANSPARENT), ..Options::default() };
     let got = render_view(&d, p, &VIEW, &opts).unwrap();
     assert!(want.pixels().iter().any(|c| c.alpha() == 255));

@@ -940,9 +940,10 @@ fn frosted(g: &Glass, frame: EffectFrame<'_>) -> Vec<[f32; 4]> {
     let mut frosted = back.clone();
     let sigma = g.frost / 2.0 * scale;
     if let Some(r) = seen {
-        crate::backdrop::extend_from(&mut frosted, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
+        let r = r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad));
+        crate::backdrop::extend_from(&mut frosted, r);
         if exact {
-            return crate::system_backdrop::softened(&frosted, sigma);
+            return crate::system_backdrop::softened(&frosted, sigma, r);
         }
         fx::system_blur(&mut frosted, sigma, crate::backdrop::corner(shape, xf), pad);
     } else {

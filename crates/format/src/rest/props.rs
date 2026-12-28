@@ -258,6 +258,7 @@ fn image(cx: &mut Ctx, p: &Value) -> ImagePaint {
         rendition,
         video: Default::default(),
         alt: String::new(),
+        own_edge: p.get("ownEdge").and_then(Value::as_bool) == Some(true),
     }
 }
 

@@ -369,6 +369,7 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
         fade: None,
         export: None,
         until: None,
+        rim: None,
         doc: scene,
         scale: view.scale,
         outline_mode: false,

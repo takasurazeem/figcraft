@@ -867,7 +867,9 @@ fn a_variation_moves_points_by_parts_of_a_unit() {
         let coords = weight.map_or_else(Default::default, |w| face.coords(&values(w)));
         let path = face.outline_at(face.glyph_for('7'), &coords);
         let points = path.elements().iter().filter_map(figcraft_geom::kurbo::PathEl::end_point);
-        points.filter(|p| (p.x - p.x.round()).abs() > 0.05 || (p.y - p.y.round()).abs() > 0.05).count()
+        // Between two curves a font leaves out the point midway: halves are its own.
+        let part = |v: f64| (v * 2.0 - (v * 2.0).round()).abs() > 0.1;
+        points.filter(|p| part(p.x) || part(p.y)).count()
     };
     assert_eq!(parts(None), 0);
     // Several, as one weight may happen to fall on whole units.

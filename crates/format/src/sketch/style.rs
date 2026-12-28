@@ -124,7 +124,8 @@ fn paint(cx: &mut Cx, f: &Value, w: f64, h: f64) -> Option<Value> {
                 cx.warn("image fills stored inside the JSON were skipped");
                 return None;
             };
-            let mut p = json!({"type": "IMAGE", "imageRef": r});
+            // A shape filled with an image cuts what that has cut already; an image that is a layer has the one edge.
+            let mut p = json!({"type": "IMAGE", "imageRef": r, "ownEdge": true});
             match f.get("patternFillType").and_then(Value::as_i64).unwrap_or(1) {
                 0 => {
                     let (r, pixels) = super::pdf_image::tiled(r);

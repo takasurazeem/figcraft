@@ -33,6 +33,7 @@ pub mod shadow;
 mod steps;
 mod system_backdrop;
 mod system_curves;
+mod system_overlap;
 mod system_path;
 mod system_picture;
 mod system_steps;
@@ -381,6 +382,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         bounds: &bounds,
         export: None,
         until: None,
+        rim: None,
     }
     .on_page_of(page);
     let xf = view.transform();
@@ -441,6 +443,7 @@ fn nodes_into(
         bounds: &bounds,
         export,
         until: None,
+        rim: None,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
     let depth = draw::layer_depth();
@@ -980,6 +983,8 @@ mod system_edge_tests;
 mod system_layer_tests;
 #[cfg(test)]
 mod system_mask_tests;
+#[cfg(test)]
+mod system_overlap_tests;
 #[cfg(test)]
 mod system_shadow_tests;
 #[cfg(test)]

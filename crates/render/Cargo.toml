@@ -14,6 +14,7 @@ figcraft-color = { workspace = true }
 figcraft-doc = { workspace = true }
 figcraft-format = { workspace = true }
 figcraft-text = { workspace = true }
+figcraft-system-blur = { workspace = true }
 figcraft-pathops = { workspace = true }
 tiny-skia = { workspace = true }
 craft-image-codecs = { workspace = true }

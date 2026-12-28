@@ -74,12 +74,19 @@ pub struct Ctx<'a, 'd> {
     pub export: Option<&'a crate::system_backdrop::Export<'a>>,
     /// Drawing again only what lies under a layer.
     pub until: Option<&'a crate::system_backdrop::Until>,
+    /// The mask whose border is drawn next, over what it clips ([`draw_rimmed`]), and the layer that draws that.
+    pub rim: Option<(NodeId, &'a Node)>,
 }
 
 impl Ctx<'_, '_> {
     /// How shadows are drawn on a pixmap that lies at `on`.
     fn shadows_on(&self, on: Image) -> shadow::System {
-        shadow::System::on(self.system_drawing, on).halved(self.until.is_some()).starting_at(self.export.map_or((0, 0), |e| e.corner))
+        shadow::System::on(self.system_drawing, on).halved(self.is_smaller()).starting_at(self.export.map_or((0, 0), |e| e.corner))
+    }
+
+    /// Whether what lies under a layer is drawn again at a smaller size.
+    fn is_smaller(&self) -> bool {
+        self.until.is_some_and(crate::system_backdrop::Until::is_smaller)
     }
 
     /// Runs `draw`, what a layer draws. Where it draws that `again` after, a render that ended in it ends there once more.
@@ -276,13 +283,20 @@ fn scaled_by_the_system(ctx: &Ctx, p: &Paint, (w, h): (f64, f64), within: tiny_s
     let takes = |placed| crate::resample::takes(device.pre_concat(placed));
     let (image, transform) = crate::paint::whole_image(img, (w, h), ctx.time, ctx.doc, takes)?;
     let covers = crate::paint::covers_box(img, f64::from(image.width()), f64::from(image.height()), w, h);
+    // Drawn past the box too: round it, as a stroke.
+    let past = [-within.left(), -within.top(), within.right() - w as f32, within.bottom() - h as f32].iter().any(|v| *v > 1e-3);
     let drawing = as_drawn(ctx, img, &image, transform);
     // A drawing ends where it ends, also within a pixel that the outline covers no more of: that has its share of both.
     let ends = drawing.is_some();
     let (image, transform) = drawing.unwrap_or((image, transform));
     on_device_pixels(within, xf, limit, p.opacity.clamp(0.0, 1.0), |device, area, clip| {
         let clip = if ends { clip.round_out().map_or(clip, |r| r.to_rect()) } else { clip };
-        crate::resample::system(&image, device.pre_concat(transform), area, clip, covers && !ends)
+        let edge = match (ends || !covers, img.own_edge) {
+            (false, own) if past || !own => crate::resample::Edge::GoesOn,
+            (_, true) => crate::resample::Edge::Own,
+            _ => crate::resample::Edge::Shared,
+        };
+        crate::resample::system(&image, device.pre_concat(transform), area, clip, edge)
     })
 }
 
@@ -334,7 +348,7 @@ fn system_tile(ctx: &Ctx, img: &ImagePaint, device: Transform, opacity: f32) -> 
     let pixmap = if (tw as u32, th as u32) == (image.width(), image.height()) {
         image
     } else {
-        std::sync::Arc::new(crate::resample::system(&image, onto, area, area.to_rect(), false)?)
+        std::sync::Arc::new(crate::resample::system(&image, onto, area, area.to_rect(), crate::resample::Edge::Shared)?)
     };
     Some(Prepared::Pattern {
         pixmap,
@@ -1398,7 +1412,7 @@ fn draw_closed(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: 
 #[inline(never)]
 fn draw_stepped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) -> bool {
     let blurs = |e: &Effect| e.visible && matches!(&e.kind, EffectKind::LayerBlur(b) if !b.is_progressive() && b.sanitized().radius > 0.0);
-    if !(ctx.system_edges && n.visible && n.effects.iter().any(blurs)) || ctx.outline_mode || ctx.outlined.contains(&n.id) || ctx.until.is_some() {
+    if !(ctx.system_edges && n.visible && n.effects.iter().any(blurs)) || ctx.outline_mode || ctx.outlined.contains(&n.id) || ctx.is_smaller() {
         return false;
     }
     let xf = parent_xf * n.transform;
@@ -1757,7 +1771,7 @@ fn keep_within(p: &mut Pixmap, r: Rect) {
 fn painted_whole(ctx: &Ctx, n: &Node, lxf: Affine, (w, h): (u32, u32)) -> Option<Pixmap> {
     let casts = |e: &Effect| matches!(&e.kind, EffectKind::DropShadow(s) if e.visible && s.radius * ctx.scale > 0.0);
     let step = Step::at(lxf * figcraft_geom::Point::ORIGIN);
-    if !ctx.system_edges || ctx.until.is_some() || step.back == (0.0, 0.0) || !n.effects.iter().any(casts) {
+    if !ctx.system_edges || ctx.is_smaller() || step.back == (0.0, 0.0) || !n.effects.iter().any(casts) {
         return None;
     }
     let _held = crate::layer_budget::Held::take(w, h, 1)?;
@@ -1783,7 +1797,7 @@ fn draw_pixel_shadows(
     let mut caster = shadow::Caster::new(ctx.doc, n, from, lxf, ctx.scale, letters);
     caster.on = Some(own);
     caster.corner = ctx.export.map_or((0, 0), |e| e.corner);
-    caster.half = ctx.until.is_some();
+    caster.half = ctx.is_smaller();
     if letters.is_some() {
         caster.designed = shadowed_letters(n, lxf).map(|l| vec![l]);
         caster.inked = one_ink(n);
@@ -1940,7 +1954,7 @@ fn draw_group_inner_shadows(ctx: &Ctx, layer: &mut Pixmap, n: &Node) {
     let cover = layer.clone();
     for e in n.effects.iter().filter(|e| e.visible) {
         if let EffectKind::InnerShadow(s) = &e.kind
-            && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, shadow::System::from(ctx.system_drawing).halved(ctx.until.is_some()), s)
+            && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, shadow::System::from(ctx.system_drawing).halved(ctx.is_smaller()), s)
         {
             ctx.composite(layer, (0, 0), &sh, 1.0, s.blend);
         }
@@ -2113,6 +2127,16 @@ fn backdrop_layer(
         return None;
     }
     let ((lx, ly), (lw, lh)) = (at, size);
+    let on = Image::of(pix, ctx.under).at_pixel(at).at;
+    let there = figcraft_geom::kurbo::Vec2::new(f64::from(on.0), f64::from(on.1));
+    let whole = backdrop::seen(sh, lxf);
+    let drawn_there =
+        |e: &&crate::system_backdrop::Export| crate::system_backdrop::drawn_there(ctx.doc, e, n.id, sh, (whole.x0 + there.x, whole.y0 + there.y));
+    // Only what overlaps it is taken in, and with none of that nothing is shown.
+    let below = ctx.export.filter(|e| ctx.system_edges && drawn_there(e)).and_then(|_| crate::system_overlap::below(ctx, n));
+    if below.is_some_and(|b| !b.overlaps) {
+        return None;
+    }
     let pad = backdrop::pad(n, ctx.scale);
     let p = i32::try_from(pad).unwrap_or(0);
     let back = backdrop::backdrop(pix, ctx.under, lx.saturating_sub(p), ly.saturating_sub(p), lw + pad * 2, lh + pad * 2)?;
@@ -2120,7 +2144,15 @@ fn backdrop_layer(
     // The picture that is blurred ends with the image and with each frame round the layer that clips it; what glass shows
     // goes on past those frames.
     let glass = n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::Glass(_)));
-    let whole = backdrop::seen(sh, lxf);
+    // A layer that only lies beside it, in the same pixels, isn't taken in.
+    let mut back = back;
+    if below.is_some_and(|b| b.beside)
+        && let Some(alone) =
+            crate::system_backdrop::beneath_alone(ctx, n.id, figcraft_geom::transform_rect_bbox(ctx.doc.world_transform(n.id), n.local_rect()))
+        && let Some(part) = backdrop::backdrop(&alone, None, on.0.saturating_sub(p), on.1.saturating_sub(p), back.width(), back.height())
+    {
+        back = part;
+    }
     let room = ctx.system_drawing.then(|| {
         let clips = || clips_round(ctx.doc, n, lxf).filter(|_| !glass);
         let own = |c: &Rect| [c.x0 - whole.x0, c.y0 - whole.y0, c.x1 - whole.x1, c.y1 - whole.y1].iter().all(|d| d.abs() < 0.01);
@@ -2131,12 +2163,7 @@ fn backdrop_layer(
     });
     let seen = room.map(|room| whole.intersect(room.all));
     let smaller = room.zip(backdrop::blurs_smaller(n, ctx.scale)).and_then(|(room, by)| {
-        let on = Image::of(pix, ctx.under).at_pixel(at).at;
-        let there = figcraft_geom::kurbo::Vec2::new(f64::from(on.0), f64::from(on.1));
-        let corner = (whole.x0 + there.x, whole.y0 + there.y);
-        let export = ctx
-            .export
-            .filter(|e| crate::system_backdrop::drawn_there(ctx.doc, e, n.id, sh, corner) && !crate::system_backdrop::in_glass(ctx.doc, n.id));
+        let export = ctx.export.filter(drawn_there).filter(|_| !crate::system_backdrop::in_glass(ctx.doc, n.id));
         let mut small = export.and_then(|_| crate::system_backdrop::beneath(ctx, n.id, room.moved(there), by))?;
         small.at = (small.at.0 - i64::from(on.0), small.at.1 - i64::from(on.1));
         Some(small)
@@ -3092,8 +3119,21 @@ fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: 
     };
     // A layer left for the mask above it to draw.
     let mut left = None;
+    // The border drawn with what the mask under it clips.
+    let mut rim = None;
     for run in Document::paint_runs_of(&nodes, top_first) {
         let (Some(&c), Some(Some(cn))) = (kids.get(run.start), nodes.get(run.start)) else { continue };
+        if rim.take() == Some(run.start) {
+            continue;
+        }
+        if !top_first
+            && let Some(Some(border)) = nodes.get(run.start + 1)
+            && !nodes.get(run.start + 2).copied().flatten().is_some_and(|next| is_rim(border, border.transform, next))
+            && draw_rimmed(ctx, pix, (cn, border), xf, depth)
+        {
+            rim = Some(run.start + 1);
+            continue;
+        }
         if cn.is_mask && cn.visible {
             // Inside a mask's own pixels, a shown alpha or luminance mask draws once and masks
             // through those same pixels: drawn twice, nested ones would double at every level.
@@ -3110,6 +3150,72 @@ fn draw_children_once(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: 
             }
         }
     }
+}
+
+/// Whether `border` is no more than the border of the box or shape `m` is, whatever else that is, which lies at `at` beside it.
+fn is_rim(m: &Node, at: Affine, border: &Node) -> bool {
+    let apart = border.transform.as_coeffs().iter().zip(at.as_coeffs()).any(|(a, b)| (a - b).abs() > 1e-6);
+    !apart
+        && (border.width, border.height) == (m.width, m.height)
+        && border.corners == m.corners
+        && border.kind == m.kind
+        && border.visible
+        && !border.is_mask
+        && border.children.is_empty()
+        && border.has_visible_stroke()
+        && !border.fills.iter().any(|f| f.visible)
+        && !border.effects.iter().any(|e| e.visible)
+}
+
+/// Draw group `g` of a mask and what it clips, and `border`, the mask's, over it, where the system's graphics cut both at once:
+/// in a pixel at the edge the border takes its share, what the mask clips the share of what lies inside of the border, and
+/// the page keeps the rest. False, with nothing drawn, for anything else.
+#[inline(never)]
+fn draw_rimmed(ctx: &Ctx, pix: &mut Pixmap, (g, border): (&Node, &Node), xf: Affine, depth: usize) -> bool {
+    let plain = |p: &Paint| p.opacity >= 1.0 && p.blend == BlendMode::Normal && matches!(&p.kind, PaintKind::Solid { color } if color.a >= 1.0);
+    let bare = |n: &Node| n.opacity >= 1.0 && matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) && !n.effects.iter().any(|e| e.visible);
+    if !(ctx.system_edges && !ctx.casting && !ctx.masking && !ctx.outline_mode && ctx.until.is_none())
+        || !(matches!(g.kind, NodeKind::Group) && g.visible && bare(g))
+        || !(bare(border) && border.strokes.iter().filter(|p| p.visible).all(plain))
+        || [g.id, border.id].iter().any(|id| ctx.skip.contains(id) || ctx.outlined.contains(id))
+    {
+        return false;
+    }
+    let mut masks = g.children.iter().filter_map(|c| ctx.doc.node(*c)).filter(|c| c.is_mask && c.visible);
+    let Some(m) = masks.next().filter(|m| {
+        !m.show_mask && m.mask_type == figcraft_doc::MaskType::Vector && m.children.is_empty() && is_rim(m, g.transform * m.transform, border)
+    }) else {
+        return false;
+    };
+    // Only over a fill of the mask's own, and a border at one side of its edge.
+    let filled = |c: &NodeId| ctx.doc.node(*c).is_some_and(|c| !c.is_mask && is_drawn_mask(ctx, c, m));
+    if masks.next().is_some() || border.stroke.align == figcraft_doc::StrokeAlign::Center || !g.children.first().is_some_and(filled) {
+        return false;
+    }
+    let Some(area) = masked_area(ctx, pix, g.id, &[border.id], xf) else { return false };
+    let Some(_held) = crate::layer_budget::Held::take(area.width(), area.height(), 2) else { return false };
+    let Some(before) = pix.clone_rect(area) else { return false };
+    let mut lined = before.clone();
+    {
+        let at = (area.x(), area.y());
+        let under = Under { replaces: true, ..Under::new(pix, at, ctx.under) };
+        let back = Affine::translate((-f64::from(at.0), -f64::from(at.1)));
+        draw_layer(&Ctx { under: Some(&under), cut: None, ..*ctx }, &mut lined, border, back * xf, depth + 1);
+    }
+    draw_layer(&Ctx { rim: Some((m.id, border)), ..*ctx }, pix, g, xf, depth + 1);
+    // What the border makes of the page is what it makes of this.
+    crate::fx::overlap_rows(pix, (area.x(), area.y()), &lined, |to, lined, row, first| {
+        let from = (row as usize * area.width() as usize + first as usize) * 4;
+        let before = before.data().get(from..from + lined.len()).unwrap_or_default();
+        for ((to, lined), before) in to.as_chunks_mut::<4>().0.iter_mut().zip(lined.as_chunks::<4>().0).zip(before.as_chunks::<4>().0) {
+            if lined != before {
+                let sum = |c: usize| (i16::from(to[c]) + i16::from(lined[c]) - i16::from(before[c])).clamp(0, 255) as u8;
+                let alpha = sum(3);
+                *to = [sum(0).min(alpha), sum(1).min(alpha), sum(2).min(alpha), alpha];
+            }
+        }
+    });
+    true
 }
 
 #[cfg(test)]
@@ -3220,7 +3326,20 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, (mask_id, content): (NodeId, &[NodeI
     if ctx.system_edges && !ctx.casting && m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Vector && !m.show_mask) {
         // The system's graphics clip by an outline, each layer drawn inside on its own: one paint by what is left
         // of its cover, anything more (a group, a layer with shadows) as it comes out whole.
-        let whole = Mask::from_pixmap(mask_px.as_ref(), MaskType::Alpha);
+        let mut whole = Mask::from_pixmap(mask_px.as_ref(), MaskType::Alpha);
+        if let Some((_, border)) = ctx.rim.filter(|(id, _)| *id == mask_id)
+            && border.stroke.align == figcraft_doc::StrokeAlign::Inside
+            && let Some(mut alone) = Pixmap::new(w, h)
+        {
+            // It lies beside the group, the mask in it.
+            let mut border = Box::new(border.clone());
+            if let Some(m) = m {
+                border.transform = m.transform;
+            }
+            draw_layer(&Ctx { under: None, cut: None, rim: None, ..*ctx }, &mut alone, &border, axf, depth + 1);
+            whole.data_mut().iter_mut().zip(alone.data().as_chunks::<4>().0).for_each(|(c, px)| *c = c.saturating_sub(px[3]));
+        }
+        let whole = whole;
         if let Some(m) = filled {
             let Some(mut layer) = Pixmap::new(w, h) else { return };
             let mxf = axf * m.transform;
@@ -3397,7 +3516,7 @@ fn blit_held(pix: &mut Pixmap, bitmap: &figcraft_text::ColorBitmap, place: Affin
             return None;
         }
         let area = tiny_skia::IntRect::from_ltrb(r.x0.floor() as i32, r.y0.floor() as i32, r.x1.ceil() as i32, r.y1.ceil() as i32)?;
-        let out = crate::resample::system(&image, ts_transform(place), area, area.to_rect(), false)?;
+        let out = crate::resample::system(&image, ts_transform(place), area, area.to_rect(), crate::resample::Edge::Shared)?;
         Some((area, out))
     };
     match shown() {

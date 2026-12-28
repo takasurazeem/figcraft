@@ -1,7 +1,7 @@
 //! Backdrop blurs as an app that draws with the system's graphics exports them, for pages it draws
 //! ([`figcraft_doc::Document::system_drawing`]). Measured on such exports of flat greys, ramps and repeated patterns:
 //!
-//! - The blur is Core Image's public Gaussian in 16-bit numbers: [`soften`].
+//! - The blur is Core Image's public Gaussian in 16-bit numbers: [`soften`], which has the system do it where that is there.
 //! - From a deviation of [`HALVED_FROM`] pixels, a background blur works on what lies under the layer drawn again at half
 //!   the size ([`beneath`]), from one of [`QUARTERED_FROM`] at a quarter, which goes back as large as it was ([`enlarged`]).
 //!   Glass always blurs the pixels there are.
@@ -43,9 +43,16 @@ pub struct Until {
     /// The group that casts a shadow which the layer is in.
     shadowed: Option<NodeId>,
     reached: Cell<bool>,
+    /// It is drawn at the size of the export, not a smaller one.
+    full: bool,
 }
 
 impl Until {
+    /// Whether what is drawn is smaller than the export.
+    pub(crate) fn is_smaller(&self) -> bool {
+        !self.full
+    }
+
     /// Whether a render that comes to `layer` ends there, or has ended.
     pub(crate) fn ends(&self, layer: NodeId) -> bool {
         if layer == self.layer {
@@ -57,10 +64,7 @@ impl Until {
     /// Whether layer `n`, one without others in it, lies outside of what is taken in, if only right beside it: it isn't
     /// drawn then, though one of the larger pixels reaches over it, but for one in the same group that casts a shadow.
     pub(crate) fn leaves_out(&self, doc: &Document, n: &figcraft_doc::Node) -> bool {
-        let apart = |b: Rect| {
-            let shared = b.intersect(self.within);
-            shared.width() < 0.01 || shared.height() < 0.01
-        };
+        let apart = |b: Rect| !crate::system_overlap::meets(b, self.within);
         let up = |i: &NodeId| doc.node(*i)?.parent;
         let together = || self.shadowed.is_some_and(|g| std::iter::successors(Some(n.id), up).take(10_000).any(|i| i == g));
         n.children.is_empty() && !n.is_mask && crate::draw::paint_bounds(doc, n.id).is_some_and(apart) && !together()
@@ -173,7 +177,7 @@ pub(crate) fn beneath(ctx: &Ctx, id: NodeId, room: Room, by: u8) -> Option<Small
     let mut pix = Pixmap::new(view.width, view.height)?;
     let on_page = |x: f64, y: f64| (export.view.origin.0 + x / s, export.view.origin.1 + y / s);
     let within = Rect::from_points(on_page(seen.x0, seen.y0), on_page(seen.x1, seen.y1));
-    let until = Until { layer: id, within, shadowed: shadowed_group(ctx.doc, id), reached: Cell::new(false) };
+    let until = Until { layer: id, within, shadowed: shadowed_group(ctx.doc, id), reached: Cell::new(false), full: false };
     let bounds = crate::draw::Bounds::default();
     let half = Ctx { scale: view.scale, under: None, cut: None, fade: None, until: Some(&until), bounds: &bounds, ..*ctx };
     crate::draw::at_layer_depth(0, || {
@@ -192,6 +196,24 @@ pub(crate) fn beneath(ctx: &Ctx, id: NodeId, room: Room, by: u8) -> Option<Small
     }
     crate::backdrop::extend_from(&mut pix, Rect::new(x.whole.0, y.whole.0, x.whole.1, y.whole.1));
     Some(Smaller { pix, by, at: (x.start.round() as i64, y.start.round() as i64) })
+}
+
+/// What lies under layer `id`, whose box on the page is `own`, drawn again on an image like the whole export, without the
+/// layers that lie right beside it. `None` where the render can't draw it again.
+pub(crate) fn beneath_alone(ctx: &Ctx, id: NodeId, own: Rect) -> Option<Pixmap> {
+    let export = ctx.export.filter(|_| ctx.until.is_none() && ctx.system_edges)?;
+    let view = export.view;
+    let _held = crate::layer_budget::Held::take(view.width, view.height, 1)?;
+    let mut pix = Pixmap::new(view.width, view.height)?;
+    let until = Until { layer: id, within: own, shadowed: shadowed_group(ctx.doc, id), reached: Cell::new(false), full: true };
+    let bounds = crate::draw::Bounds::default();
+    let again = Ctx { scale: view.scale, under: None, cut: None, fade: None, until: Some(&until), bounds: &bounds, ..*ctx };
+    crate::draw::at_layer_depth(0, || {
+        for root in export.ids {
+            crate::draw::draw_node(&again.on_page_of(*root), &mut pix, *root, view.transform() * crate::parent_transform(ctx.doc, *root), 0);
+        }
+    });
+    until.reached().then_some(pix)
 }
 
 /// The nearest group or frame round layer `id` that casts a shadow.
@@ -277,27 +299,30 @@ fn step(level: f32) -> f32 {
     f32::from_bits(v.to_bits() & 0x7f80_0000) / 1024.0 * 255.0
 }
 
-/// Blurs `p` by a Gaussian of deviation `sigma` pixels, its edges going on past it, and makes of each colour what
+/// Blurs `p` by a Gaussian of deviation `sigma` pixels, the edges of `part` of it going on past that as they do in `p`, and makes of each colour what
 /// `then` does before it is a whole level.
-pub(crate) fn soften(p: &mut Pixmap, sigma: f64, then: impl Fn([f32; 4]) -> [f32; 4] + Sync + Send) {
-    blurred(p, sigma, (true, false), then);
+pub(crate) fn soften(p: &mut Pixmap, sigma: f64, part: Rect, then: impl Fn([f32; 4]) -> [f32; 4] + Sync + Send) {
+    blurred(p, sigma, Some(part), (true, false), then);
 }
 
 /// [`soften`] for a picture at a smaller size.
 pub(crate) fn soften_smaller(p: &mut Pixmap, sigma: f64, then: impl Fn([f32; 4]) -> [f32; 4] + Sync + Send) {
-    blurred(p, sigma, (true, true), then);
+    blurred(p, sigma, None, (true, true), then);
 }
 
 /// [`soften`] for a layer, past whose pixels lies nothing.
 pub(crate) fn soften_alone(p: &mut Pixmap, sigma: f64) {
-    blurred(p, sigma, (false, false), |px| px);
+    blurred(p, sigma, None, (false, false), |px| px);
 }
 
 /// [`soften`] without its last step: the numbers between the levels.
-pub(crate) fn softened(p: &Pixmap, sigma: f64) -> Vec<[f32; 4]> {
+pub(crate) fn softened(p: &Pixmap, sigma: f64, part: Rect) -> Vec<[f32; 4]> {
     let whole = || p.data().as_chunks::<4>().0.iter().map(|px| px.map(f32::from)).collect();
     if !(sigma.is_finite() && sigma > 0.1) {
         return whole();
+    }
+    if let Some(soft) = by_the_system(p, sigma, Some(part), true) {
+        return soft;
     }
     let loss = loss(sigma);
     let mut soft = fx::gaussian_floats(p, sigma.min(fx::MAX_SIGMA), REACH, true);
@@ -308,11 +333,30 @@ pub(crate) fn softened(p: &Pixmap, sigma: f64) -> Vec<[f32; 4]> {
     soft
 }
 
-fn blurred(p: &mut Pixmap, sigma: f64, (goes_on, half): (bool, bool), then: impl Fn([f32; 4]) -> [f32; 4] + Sync + Send) {
+/// `p` blurred by Core Image itself ([`figcraft_system_blur`]), in the numbers between the levels: on macOS, where the
+/// system's drawing is on ([`figcraft_text::system_ink`]). What follows it here stands in elsewhere.
+fn by_the_system(p: &Pixmap, sigma: f64, part: Option<Rect>, goes_on: bool) -> Option<Vec<[f32; 4]>> {
+    let mut picture = figcraft_system_blur::Picture::new(p.data(), p.width(), p.height());
+    if let Some(part) = part {
+        let ((x0, x1), (y0, y1)) = crate::backdrop::pixels_of(p, part)?;
+        picture.part = [x0, y0, x1 - x0 + 1, y1 - y0 + 1].map(|v| v as u32);
+    }
+    (sigma > 0.1 && figcraft_text::system_ink()).then(|| figcraft_system_blur::numbers(picture, sigma, !goes_on))?
+}
+
+fn blurred(p: &mut Pixmap, sigma: f64, part: Option<Rect>, (goes_on, half): (bool, bool), then: impl Fn([f32; 4]) -> [f32; 4] + Sync + Send) {
     if !(sigma.is_finite() && sigma >= 0.0) {
         return;
     }
     let w = p.width() as usize;
+    if let Some(soft) = by_the_system(p, sigma, part, goes_on) {
+        fx::rows_mut(p.data_mut(), w, |y0, rows| {
+            for (px, soft) in rows.as_chunks_mut::<4>().0.iter_mut().zip(soft.get(y0 * w..).unwrap_or_default()) {
+                *px = then(*soft).map(|c| (c + 0.5).clamp(0.0, 255.0) as u8);
+            }
+        });
+        return;
+    }
     let loss = if sigma > 0.1 { loss(sigma) + if half { HALF_LOSS } else { 0.0 } } else { 0.0 };
     let soft = if sigma > 0.1 { fx::gaussian_floats(p, sigma.min(fx::MAX_SIGMA), REACH, goes_on) } else { Vec::new() };
     fx::rows_mut(p.data_mut(), w, |y0, rows| {

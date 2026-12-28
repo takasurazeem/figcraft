@@ -635,6 +635,10 @@ pub struct ImagePaint {
     /// What the image shows, read by screen readers as its name (empty: decoration, not read).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alt: String,
+    /// The image has an edge of its own where it ends with the shape it fills: a pixel both cut shows its share of each. Drawn on
+    /// pages drawn as the system draws; an image that is a layer itself has the one edge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_edge: bool,
 }
 
 /// A video fill's playback options in a presented prototype. Saved; the playhead isn't.
@@ -971,6 +975,7 @@ impl Paint {
                 rendition: None,
                 video: VideoPlayback::default(),
                 alt: String::new(),
+                own_edge: false,
             }),
             opacity: 1.0,
             visible: true,

@@ -68,6 +68,7 @@ pub fn cell_pixmap(
         fade: None,
         export: None,
         until: None,
+        rim: None,
         doc,
         scale: kx.max(ky) * cell.scale,
         outline_mode: false,

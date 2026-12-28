@@ -130,6 +130,17 @@ fn spans(start: i32, n: usize, clip: (f64, f64), t: f64, s: f64, len: usize) -> 
     Some(spans)
 }
 
+/// How an image ends, where its edge lies within a pixel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Edge {
+    /// Its edge pixels show past it, for a stroke round the box it covers.
+    GoesOn,
+    /// Where the shape it fills ends too, that fades the pixel once already: an image that is a layer itself.
+    Shared,
+    /// It fades the pixel, and the shape does once more: a shape filled with an image.
+    Own,
+}
+
 /// `src` over device area `area` under `m`, as an app that draws with the system's graphics shows an
 /// image, larger or smaller; `None` where `m` turns it. Measured on what such exports hold:
 ///
@@ -142,15 +153,17 @@ fn spans(start: i32, n: usize, clip: (f64, f64), t: f64, s: f64, len: usize) -> 
 /// - one at its own size shows the nearest of its pixels in each, the later of two as near;
 /// - what else is left, a fraction of a pixel or an enlargement, blends neighbours by [`BLENDS`].
 ///
-/// The image ends where its own edge cuts a pixel; not again where the edge of `clip` (the shape it
-/// fills, in device pixels) does, which fades it once already. One that `goes_on` shows its edge pixels
-/// past its edge instead, for a stroke round the box it covers.
-pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect, goes_on: bool) -> Option<Pixmap> {
+/// The image ends where its own edge cuts a pixel ([`Edge`]). One that starts between two pixels of `clip` (the box of the shape
+/// it fills, in device pixels) isn't shown at its own size or a half of it, which would need none blended, but as at any other.
+pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect, edge: Edge) -> Option<Pixmap> {
     let ((mut sx, tx), (mut sy, ty)) = straight(m)?;
     let (shown_x, shown_y) = (sx * f64::from(src.width()), sy * f64::from(src.height()));
     let fraction = |s: f64, len: u32| ((1.0 / s.abs()).round() * s.abs() - 1.0).abs() * f64::from(len) < 0.01;
     let see_through = || src.data().as_chunks::<4>().0.iter().any(|p| p[3] < 255);
     let whole = fraction(sx, src.width()) && fraction(sy, src.height());
+    // Whether it starts between two pixels of `clip`, counted from where that does.
+    let off = |t: f64, from: f32| (t - f64::from(from)).rem_euclid(1.0);
+    let between = [off(tx, clip.left()), off(ty, clip.top())].iter().any(|o| *o > 1e-3 && *o < 1.0 - 1e-3);
     // The half drawn from, with its share of the layers' budget: none is held where none is made.
     let mut half: Option<(Pixmap, crate::layer_budget::Held)> = None;
     loop {
@@ -161,6 +174,11 @@ pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect, goes
         if more(sx, w) || more(sy, h) || w < 2 || h < 2 {
             break;
         }
+        // The one that would leave it at its own size, but between the pixels of the shape it fills, isn't made.
+        let last = |s: f64| (s.abs() * 2.0 - 1.0).abs() < 1e-4;
+        if last(sx) && last(sy) && between {
+            break;
+        }
         let held = crate::layer_budget::Held::take(w.div_ceil(2), h.div_ceil(2), 1)?;
         let next = halved(from)?;
         sx *= f64::from(w) / f64::from(next.width());
@@ -168,7 +186,7 @@ pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect, goes
         half = Some((next, held));
     }
     // At its own size.
-    let full = half.is_none() && (shown_x - f64::from(src.width())).abs() < 1e-3 && (shown_y - f64::from(src.height())).abs() < 1e-3;
+    let full = half.is_none() && !between && (shown_x - f64::from(src.width())).abs() < 1e-3 && (shown_y - f64::from(src.height())).abs() < 1e-3;
     let src = half.as_ref().map_or(src, |(p, _)| p);
     let _drawn = crate::layer_budget::Held::take(area.width(), area.height(), 1)?;
     let (cols, wide) = scaled_axis((area.x(), area.width() as usize), (tx, sx), src.width() as usize, full)?;
@@ -182,9 +200,11 @@ pub(crate) fn system(src: &Pixmap, m: Transform, area: IntRect, clip: Rect, goes
     };
     let small = scaled(src, (&mut cols, wide), (&mut rows, high), &|| whole && see_through())?;
     let small = small.as_ref().map_or(src, |(p, _)| p);
-    if !goes_on {
-        end_at(&mut cols, area.x(), (clip.left().into(), clip.right().into()), (tx, tx + shown_x));
-        end_at(&mut rows, area.y(), (clip.top().into(), clip.bottom().into()), (ty, ty + shown_y));
+    if edge != Edge::GoesOn {
+        let across = (edge == Edge::Shared).then_some((clip.left().into(), clip.right().into()));
+        let down = (edge == Edge::Shared).then_some((clip.top().into(), clip.bottom().into()));
+        end_at(&mut cols, area.x(), across, (tx, tx + shown_x));
+        end_at(&mut rows, area.y(), down, (ty, ty + shown_y));
     }
     let mut out = weighted(small, &cols, &rows)?;
     if let Some(drawn) = by_system {
@@ -219,18 +239,20 @@ fn halved(src: &Pixmap) -> Option<Pixmap> {
     Some(out)
 }
 
-/// `spans`, of the device pixels from `start`, faded by how much of each one's part inside `clip`
-/// lies between the image's `ends`.
-fn end_at(spans: &mut [Span], start: i32, clip: (f64, f64), ends: (f64, f64)) {
+/// `spans`, of the device pixels from `start`, faded by how much of each lies between the image's `ends`: of its part inside
+/// `clip` where that fades it once already.
+fn end_at(spans: &mut [Span], start: i32, clip: Option<(f64, f64)>, ends: (f64, f64)) {
     let ends = (ends.0.min(ends.1), ends.0.max(ends.1));
     for (i, span) in spans.iter_mut().enumerate() {
         let d = f64::from(start) + i as f64;
-        let (from, to) = (d.max(clip.0), (d + 1.0).min(clip.1));
-        let (from, to) = if to > from { (from, to) } else { (d, d + 1.0) };
+        let part = clip.map_or((d, d + 1.0), |c| (d.max(c.0), (d + 1.0).min(c.1)));
+        let (from, to) = if part.1 > part.0 { part } else { (d, d + 1.0) };
         let share = ((to.min(ends.1) - from.max(ends.0)) / (to - from)).clamp(0.0, 1.0);
         // Short of whole by rounding alone.
         if share < 0.999 {
-            span.weights.iter_mut().for_each(|w| *w *= share as f32);
+            // An edge of its own is in whole levels.
+            let share = if clip.is_none() { (share * 255.0 + 1e-3).floor() / 255.0 } else { share } as f32;
+            span.weights.iter_mut().for_each(|w| *w *= share);
         }
     }
 }

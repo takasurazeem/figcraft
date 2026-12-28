@@ -196,15 +196,19 @@ pub(crate) fn corner(shape: &Outline, xf: Affine) -> (f64, f64) {
     (b.x0, b.y0)
 }
 
+/// The first and the last column, and row, of `p` that `r` reaches into.
+pub(crate) fn pixels_of(p: &Pixmap, r: Rect) -> Option<((usize, usize), (usize, usize))> {
+    let span = |a: f64, b: f64, n: u32| {
+        let (a, b) = ((a + 0.01).floor().max(0.0), (b - 0.01).ceil().min(f64::from(n)));
+        (b > a).then_some((a as usize, b as usize - 1))
+    };
+    span(r.x0, r.x1, p.width()).zip(span(r.y0, r.y1, p.height()))
+}
+
 /// Give the pixels of `p` outside `r` (in its pixels) the colour of the nearest one inside.
 pub(crate) fn extend_from(p: &mut Pixmap, r: Rect) {
     let (w, h) = (p.width() as usize, p.height() as usize);
-    // The first and last pixel it reaches into.
-    let span = |a: f64, b: f64, n: usize| {
-        let (a, b) = ((a + 0.01).floor().max(0.0), (b - 0.01).ceil().min(n as f64));
-        (b > a).then_some((a as usize, b as usize - 1))
-    };
-    let (Some((x0, x1)), Some((y0, y1))) = (span(r.x0, r.x1, w), span(r.y0, r.y1, h)) else { return };
+    let Some(((x0, x1), (y0, y1))) = pixels_of(p, r) else { return };
     let px = p.data_mut().as_chunks_mut::<4>().0;
     for row in px.chunks_exact_mut(w).take(y1 + 1).skip(y0) {
         if let (Some(a), Some(b)) = (row.get(x0).copied(), row.get(x1).copied()) {
@@ -265,10 +269,6 @@ pub fn soften_start(cover: &mut [u8], (width, stride): (usize, usize), b: Rect) 
 /// Put the blurred `back` in the place of the pixels of `dst` at `at`, `opacity` of it, through the
 /// layer's `shape` (`xf`: local → the pixels of `back`); `apart`, its [`picture_box`] where `dst` is a layer of its own ([`is_apart`]).
 pub fn put_through(dst: &mut Pixmap, at: (i32, i32), back: &Pixmap, (shape, xf): (&Outline, Affine), opacity: f32, apart: Option<Rect>) {
-    // With nothing to blur, what is there stays.
-    if back.data().iter().all(|v| *v == 0) {
-        return;
-    }
     let Some(cover) = spread_alpha(std::slice::from_ref(shape), 0.0, xf, back.width(), back.height(), true) else { return };
     let Some(size) = tiny_skia::IntSize::from_wh(cover.width(), cover.height()) else { return };
     let part = |c: &[u8; 4]| (f32::from(c[3]) * opacity).round() as u8;
@@ -340,12 +340,13 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 if stepped {
                     b = glass::moved(&b, (-step.back.0, -step.back.1), true)?;
                 }
+                let seen = seen.map(|r| r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
                 if let Some(r) = seen {
-                    extend_from(&mut b, r + figcraft_geom::kurbo::Vec2::new(f64::from(pad), f64::from(pad)));
+                    extend_from(&mut b, r);
                 }
                 let at = Affine::translate((f64::from(pad), f64::from(pad))) * xf;
                 match seen.filter(|_| !blur.is_progressive()) {
-                    Some(_) if exact => system_backdrop::soften(&mut b, sigma, rich),
+                    Some(r) if exact => system_backdrop::soften(&mut b, sigma, r, rich),
                     Some(_) => fx::system_blur(&mut b, sigma, corner(shape, xf), pad),
                     None => crate::blur::apply(&mut b, blur, (n.width, n.height), at, scale, (false, false)),
                 }

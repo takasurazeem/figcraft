@@ -3479,6 +3479,7 @@ dependencies = [
  "figcraft-format",
  "figcraft-geom",
  "figcraft-pathops",
+ "figcraft-system-blur",
  "figcraft-text",
  "image",
  "log",
@@ -3530,6 +3531,15 @@ dependencies = [
  "flate2",
  "thiserror 2.0.21",
  "usvg",
+]
+
+[[package]]
+name = "figcraft-system-blur"
+version = "0.21.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]

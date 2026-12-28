@@ -379,13 +379,6 @@ fn spread_by(outlines: &[Outline], spread: f64, xf: Affine, (w, h): (u32, u32), 
         && let Some(tp) = ts_path(&grown)
     {
         draw(&mut p, Exact { on, ..Exact::new(&tp, &grown, xf) }, &fill, *rule, t, true);
-        if let Ok(d) = std::env::var("DBGP") {
-            static K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let k = K.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = std::fs::write(format!("{d}/{k}_{}x{}_{spread}.rgba", p.width(), p.height()), p.data());
-            let _ = std::fs::write(format!("{d}/{k}.svg"), grown.to_svg());
-            let _ = std::fs::write(format!("{d}/{k}_o.svg"), path.to_svg());
-        }
         return Some(p);
     }
     for (path, rule) in outlines {

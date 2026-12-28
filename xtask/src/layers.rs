@@ -8,6 +8,8 @@ use std::process::Command;
 const TABLE: &[(&str, u8)] = &[
     ("geom", 0),
     ("color", 0),
+    // Calls the system without a safe wrapper: small, and with nothing of the workspace in it.
+    ("system-blur", 0),
     ("doc", 1),
     ("layout", 2),
     ("text", 2),

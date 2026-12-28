@@ -1,0 +1,22 @@
+[package]
+name = "figcraft-system-blur"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Gaussian blurs by the system itself (Core Image, macOS), for pages drawn as the system draws them"
+
+# The one crate that may call the system without a safe wrapper, there being none for Core Image: the workspace's lints
+# but for `unsafe_code`, with every such block explained. Nothing else belongs here.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "objc2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSNull", "NSObject", "NSString", "NSValue"] }

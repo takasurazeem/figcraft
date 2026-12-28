@@ -223,7 +223,8 @@ fn a_sharp_text_shadow_is_the_letters() {
     }
 }
 
-/// A picture at its own size shows whole pixels of it wherever it lies, the nearest ones; only its edges go by the true part.
+/// A picture at its own size shows whole pixels of it wherever it lies with the shape it fills, the nearest ones; only its edges go
+/// by the true part. One that starts between two pixels of that shape blends them.
 #[test]
 fn a_picture_at_its_own_size_is_not_softened() {
     let mut img = Pixmap::new(12, 12).unwrap();
@@ -231,12 +232,14 @@ fn a_picture_at_its_own_size_is_not_softened() {
         let v = (i * 97 % 251) as u8;
         *px = [v, v, v, 255];
     }
-    let shown = |x: f32| {
-        let (area, clip) = (tiny_skia::IntRect::from_xywh(0, 0, 14, 12).unwrap(), tiny_skia::Rect::from_xywh(0.0, 0.0, 14.0, 12.0).unwrap());
-        crate::resample::system(&img, tiny_skia::Transform::from_translate(x, 0.0), area, clip, false).unwrap()
+    let shown = |x: f32, left: f32| {
+        let (area, clip) = (tiny_skia::IntRect::from_xywh(0, 0, 14, 12).unwrap(), tiny_skia::Rect::from_xywh(left, 0.0, 12.0, 12.0).unwrap());
+        crate::resample::system(&img, tiny_skia::Transform::from_translate(x, 0.0), area, clip, crate::resample::Edge::Shared).unwrap()
     };
     for (x, first) in [(0.25, 0), (0.5, 0), (0.625, 1), (0.9, 1)] {
-        let p = shown(x);
+        let p = shown(x, x);
+        // A tenth of a pixel off is as good as whole to the system.
+        assert!(x > 0.8 || (2..10).any(|i| shown(x, 0.0).pixel(i + first, 5) != img.pixel(i, 5)), "{x}");
         for i in 2..10 {
             assert_eq!(p.pixel(i + first, 5), img.pixel(i, 5), "{x}: pixel {i}");
         }

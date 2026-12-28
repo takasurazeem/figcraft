@@ -173,6 +173,7 @@ fn exports_never_use_lod() {
         fade: None,
         export: None,
         until: None,
+        rim: None,
         doc: &d,
         scale,
         outline_mode: false,

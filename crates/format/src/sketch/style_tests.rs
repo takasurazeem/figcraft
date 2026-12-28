@@ -109,6 +109,9 @@ fn pattern_fill_modes() {
     assert_eq!(mode("M2"), ImageScaleMode::Crop);
     assert_eq!(mode("M3"), ImageScaleMode::Fit);
     assert_eq!(doc.images.len(), 1);
+    // The image and the shape it fills have an edge each.
+    let edges = |fills: &[figcraft_doc::color::Paint]| fills.iter().all(|f| matches!(&f.kind, PaintKind::Image(i) if i.own_edge));
+    assert!(["M0", "M1", "M2", "M3"].iter().all(|n| edges(&node(&doc, n).fills)));
 }
 
 #[test]
@@ -692,7 +695,8 @@ fn bitmap_image_under_its_fills() {
     for (name, solid_visible) in [("Off", false), ("On", true)] {
         let fills = &node(&doc, name).fills;
         assert_eq!(fills.len(), 2, "{name}");
-        assert!(matches!(fills[0].kind, PaintKind::Image(_)) && fills[0].visible, "{name}");
+        // An image that is a layer has one edge.
+        assert!(matches!(&fills[0].kind, PaintKind::Image(i) if !i.own_edge) && fills[0].visible, "{name}");
         assert!(matches!(fills[1].kind, PaintKind::Solid { .. }), "{name}");
         assert_eq!(fills[1].visible, solid_visible, "{name}");
     }

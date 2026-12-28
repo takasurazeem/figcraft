@@ -55,8 +55,12 @@ fn a_plain_colour_stays_as_it_is() {
     for sigma in [1.0, 3.0, 8.0, 15.0, 30.0] {
         for v in 0..=255 {
             let mut p = row(&[v; 9]);
-            soften(&mut p, sigma, |px| px);
-            assert!(p.data().as_chunks::<4>().0.iter().all(|px| *px == [v, v, v, 255]), "{v}, {sigma}");
+            let all = figcraft_geom::Rect::new(0.0, 0.0, p.width().into(), p.height().into());
+            soften(&mut p, sigma, all, |px| px);
+            // Core Image itself makes 223 of 224 at a deviation of 3.
+            let lost = u8::from(figcraft_text::system_ink());
+            let same = |px: &[u8; 4]| px[3] == 255 && px[..3].iter().all(|c| c.abs_diff(v) <= lost);
+            assert!(p.data().as_chunks::<4>().0.iter().all(same), "{v}, {sigma}");
         }
     }
 }
@@ -66,7 +70,8 @@ fn a_plain_colour_stays_as_it_is() {
 fn a_ramp_loses_a_part_of_a_level() {
     let ramp: Vec<u8> = (0..2048).map(|x| (x / 8) as u8).collect();
     let mut p = row(&ramp);
-    soften(&mut p, 8.0, |px| px);
+    let all = figcraft_geom::Rect::new(0.0, 0.0, p.width().into(), p.height().into());
+    soften(&mut p, 8.0, all, |px| px);
     assert_eq!(
         reds(&p, 1)[1100..1124],
         [137, 137, 137, 137, 137, 137, 138, 138, 138, 138, 138, 138, 138, 138, 139, 139, 139, 139, 139, 139, 139, 139, 140, 140]
