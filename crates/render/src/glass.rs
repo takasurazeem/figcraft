@@ -959,19 +959,19 @@ fn toned(g: &Glass, [r, green, b, a]: [f32; 4]) -> [f32; 4] {
 }
 
 /// How far in from the edge the lens of a glass that pulls starts (document units).
-const PULL_INSET: f64 = 0.475;
+pub(crate) const PULL_INSET: f64 = 0.5;
 
 /// How steep the lens of a glass that pulls is at its edge.
-const PULL_SLOPE: f32 = 1.194;
+const PULL_SLOPE: f32 = 1.188;
 
 /// How much further dispersion 1 moves the red of a glass that pulls, as a share of its pull.
-const PULL_RED: f32 = 0.12;
+const PULL_RED: f32 = 0.1;
 
 /// How much less it moves the blue.
-const PULL_BLUE: f32 = 0.055;
+const PULL_BLUE: f32 = 0.077;
 
-/// The softest edge its lens has, and what blurs every one a little more, in pixels.
-const PULL_SOFT: (f64, f64) = (1.0, 0.385);
+/// The softest edge its lens has, in pixels.
+const PULL_SOFT: f64 = 1.0;
 
 /// How far a glass that pulls moves the backdrop at coverage `m` of its blurred outline, `far` out from the middle in halves
 /// of its size, for each such half and as a share of the furthest at the middle of an edge: a lens leans by
@@ -979,6 +979,14 @@ const PULL_SOFT: (f64, f64) = (1.0, 0.385);
 fn pull_at(m: f32, far: f32) -> f32 {
     let by = |m: f32, far: f32| PULL_SLOPE * (1.0 - m) / (1.0 + (PULL_SLOPE * far * (1.0 - m)).powi(2)).sqrt();
     by(m, far) / by(0.5, 1.0)
+}
+
+/// [`soft_coverage`] by the system itself, where that draws ([`crate::system_backdrop::softened_alone`]): of what lies in the
+/// layer's `own` box.
+fn system_soft_coverage(cov: &Pixmap, sigma: f64, own: figcraft_geom::Rect, m: usize, (w, h): (usize, usize)) -> Option<Vec<f32>> {
+    let soft = crate::system_backdrop::softened_alone(cov, sigma, own)?;
+    let rows = soft.chunks_exact(cov.width() as usize).skip(m).take(h);
+    Some(rows.flat_map(|row| row.iter().skip(m).take(w).map(|px| px[3] / 255.0)).collect())
 }
 
 /// The coverage `cov` blurred by a Gaussian of `sigma` pixels, in a `w` × `h` window `m` in from its
@@ -1113,12 +1121,24 @@ fn on_own_pixels(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
 /// (`depth`) is missing there.
 fn pulled(g: &Glass, frame: EffectFrame<'_>) -> Option<Pixmap> {
     let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, .. } = frame;
-    let sigma = (g.depth * scale).clamp(PULL_SOFT.0, 200.0).hypot(PULL_SOFT.1);
+    let sigma = (g.depth * scale).clamp(PULL_SOFT, 200.0);
     let m = (3.5 * sigma).ceil() as u32 + 1;
     let shapes = std::slice::from_ref(shape);
     let cut = spread_alpha(shapes, 0.0, xf, w, h, true)?;
-    let lens = spread_alpha(shapes, -PULL_INSET, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m, true)?;
-    let soft = soft_coverage(&lens, sigma, m as usize, w as usize, h as usize);
+    // The lens starts half a unit inside of the shape: for a box as a smaller one, its curves cut into pieces as that is.
+    let (lens_of, by) = frame.inner.map_or((shapes, -PULL_INSET), |i| (std::slice::from_ref(i), 0.0));
+    let place = Affine::translate((f64::from(m), f64::from(m))) * xf;
+    let whole = frame.inner.and_then(|(path, rule)| crate::system_path::cover_of_curves(path, *rule, place, (w + 2 * m, h + 2 * m)));
+    let lens = if let Some(cover) = whole {
+        let mut lens = Pixmap::new(w + 2 * m, h + 2 * m)?;
+        lens.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(cover).for_each(|(px, c)| *px = [c; 4]);
+        lens
+    } else {
+        spread_alpha(lens_of, by, place, w + 2 * m, h + 2 * m, true)?
+    };
+    let own = figcraft_geom::transform_rect_bbox(place, shape.0.bounding_box());
+    let soft = system_soft_coverage(&lens, sigma, own, m as usize, (w as usize, h as usize));
+    let soft = soft.unwrap_or_else(|| soft_coverage(&lens, sigma, m as usize, w as usize, h as usize));
     let frosted = frosted(g, frame);
     let behind = |x: f32, y: f32| sampled((back.width(), back.height()), |i| frosted.get(i).copied(), x, y);
     let bounds = shape.0.bounding_box();
@@ -1268,8 +1288,8 @@ mod tests {
     fn the_pull_leans_by_how_far_out_it_is() {
         let pull = |m: f32, far: f32| far * pull_at(m, far);
         assert!((pull(0.5, 1.0) - 1.0).abs() < 1e-6);
-        // 0.597 × far over the length of that lean, by the same at the middle of an edge.
-        for (far, want) in [(0.5, 0.5575), (std::f32::consts::SQRT_2, 1.2582)] {
+        // 0.594 × far over the length of that lean, by the same at the middle of an edge.
+        for (far, want) in [(0.5, 0.5575), (std::f32::consts::SQRT_2, 1.2595)] {
             assert!((pull(0.5, far) - want).abs() < 1e-3, "{far}: {}", pull(0.5, far));
         }
         assert_eq!(pull(1.0, 1.0), 0.0);

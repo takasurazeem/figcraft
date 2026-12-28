@@ -47,6 +47,8 @@ pub struct EffectFrame<'a> {
     pub smaller: Option<&'a crate::system_backdrop::Smaller>,
     /// Where the layer's box starts, in layer pixels.
     pub place: figcraft_geom::Point,
+    /// The shape made smaller by [`glass::PULL_INSET`] on every side, where that is a shape of the same kind.
+    pub inner: Option<&'a Outline>,
 }
 
 /// One isolated surface of a render, and how it will be composited onto the surface below.
@@ -311,7 +313,7 @@ pub fn pad(n: &Node, scale: f64) -> u32 {
 /// from `back`: its backdrop around the layer, `pad` pixels more each way. `shape` maps through
 /// `xf` (local → layer pixels) at `scale` device pixels per unit. `None` when nothing shows.
 pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, smaller, place } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, uncut, seen, exact, smaller, place, .. } = frame;
     let pad_i = i32::try_from(pad).ok()?;
     let mut out: Option<Pixmap> = None;
     let mut cov: Option<Pixmap> = None;
@@ -367,12 +369,29 @@ pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
                 }
                 l
             }
-            EffectKind::Glass(g) => glass::glass(g, frame, glass::RoundedRect::of(n))?,
+            EffectKind::Glass(g) => {
+                let inner = smaller_by(n, glass::PULL_INSET);
+                glass::glass(g, EffectFrame { inner: inner.as_ref(), ..frame }, glass::RoundedRect::of(n))?
+            }
             _ => continue,
         };
         on_top(&mut out, layer);
     }
     out
+}
+
+/// The outline of `n`, a box or an oval, made smaller by `by` on every side, its rounded corners by as much in radius.
+pub(crate) fn smaller_by(n: &Node, by: f64) -> Option<Outline> {
+    let boxed = n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. });
+    if !boxed || n.width <= 2.0 * by || n.height <= 2.0 * by {
+        return None;
+    }
+    let mut inner = Box::new(n.clone());
+    (inner.width, inner.height) = (n.width - 2.0 * by, n.height - 2.0 * by);
+    inner.corners.radii = n.corners.radii.map(|r| (r - by).max(0.0));
+    let (mut path, rule) = crate::draw::node_outline(&Document::new(""), &inner)?;
+    path.apply_affine(Affine::translate((by, by)));
+    Some((path, rule))
 }
 
 /// `layer` over what `out` holds.
@@ -495,6 +514,7 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
             exact: doc.system_drawing(id),
             smaller: None,
             place: place(n, &shape, xf),
+            inner: None,
         },
     )
 }

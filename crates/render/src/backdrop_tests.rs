@@ -462,3 +462,20 @@ fn a_pulling_glass_draws_its_backdrop_in_from_the_edges() {
     let bright = shown(Glass { brightness: 0.1, ..lens });
     assert!((bright(127, 100) - at(127, 100) - 25.5).abs() < 1.5, "{}", bright(127, 100));
 }
+
+/// The lens of a capsule is a capsule half a unit in, not one squeezed: its ends stay round. A drawn shape has none like it.
+#[test]
+fn a_lens_is_a_smaller_shape_of_its_kind() {
+    use figcraft_geom::{Point, Shape};
+    let mut d = Document::new("inner");
+    let p = d.first_page().unwrap();
+    let id = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 200.0, 40.0).unwrap();
+    d.get_mut(id).unwrap().corners.radii = [1e9; 4];
+    let (inner, _) = super::backdrop::smaller_by(d.node(id).unwrap(), 0.5).unwrap();
+    let b = inner.bounding_box();
+    assert!([(b.x0, 0.5), (b.y0, 0.5), (b.x1, 199.5), (b.y1, 39.5)].iter().all(|(a, b)| (a - b).abs() < 1e-6), "{b:?}");
+    let end = |by: f64| Point::new(20.0, 20.0) + figcraft_geom::kurbo::Vec2::from_angle(3.0 * std::f64::consts::FRAC_PI_4) * by;
+    assert!(inner.contains(end(19.4)) && !inner.contains(end(19.6)));
+    let line = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 20.0, 20.0).unwrap();
+    assert!(super::backdrop::smaller_by(d.node(line).unwrap(), 0.5).is_none());
+}

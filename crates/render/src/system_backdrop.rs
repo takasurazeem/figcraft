@@ -333,6 +333,12 @@ pub(crate) fn softened(p: &Pixmap, sigma: f64, part: Rect) -> Vec<[f32; 4]> {
     soft
 }
 
+/// `p` blurred by the system itself where that is there, in the numbers between the levels: of what lies in `part`, with nothing
+/// past it.
+pub(crate) fn softened_alone(p: &Pixmap, sigma: f64, part: Rect) -> Option<Vec<[f32; 4]>> {
+    by_the_system(p, sigma, Some(part), false)
+}
+
 /// `p` blurred by Core Image itself ([`figcraft_system_blur`]), in the numbers between the levels: on macOS, where the
 /// system's drawing is on ([`figcraft_text::system_ink`]). What follows it here stands in elsewhere.
 fn by_the_system(p: &Pixmap, sigma: f64, part: Option<Rect>, goes_on: bool) -> Option<Vec<[f32; 4]>> {

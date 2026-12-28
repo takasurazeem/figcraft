@@ -2171,7 +2171,20 @@ fn backdrop_layer(
     let (exact, smaller, place) = (ctx.system_edges, smaller.as_ref(), backdrop::place(n, sh, lxf));
     backdrop::effects(
         n,
-        backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale, uncut, seen, exact, smaller, place },
+        backdrop::EffectFrame {
+            shape: sh,
+            back: &back,
+            pad,
+            size: (lw, lh),
+            xf: lxf,
+            scale: ctx.scale,
+            uncut,
+            seen,
+            exact,
+            smaller,
+            place,
+            inner: None,
+        },
     )
 }
 

@@ -106,6 +106,21 @@ pub(crate) fn cover(path: Exact, rule: FillRule, xf: Transform, rows: Rows, at: 
     }
 }
 
+/// The cover of `path`, placed by `xf`, of each pixel of a `w` × `h` image, its curves cut into pieces as the system does that by
+/// itself now: finer than in what such an app fills ([`cover`]). `None` off macOS, and where the system can't.
+pub(crate) fn cover_of_curves(path: &BezPath, rule: FillRule, xf: Affine, (w, h): (u32, u32)) -> Option<Vec<u8>> {
+    if !figcraft_text::system_ink() || w == 0 || h == 0 || !xf.is_finite() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    return mac::cover_of_curves(path, rule, xf, (w, h));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, rule);
+        None
+    }
+}
+
 /// A line drawn along a path: its width (in the path's units), and how it ends and turns.
 #[derive(Clone, Copy)]
 pub(crate) struct Line {
@@ -186,15 +201,24 @@ mod mac {
     const GRID: f64 = 4096.0;
     const MAX_HALVINGS: u32 = 10;
 
+    pub fn cover_of_curves(path: &figcraft_geom::BezPath, rule: FillRule, xf: figcraft_geom::Affine, size: (u32, u32)) -> Option<Vec<u8>> {
+        let rows = Rows::Up(super::Image { at: (0, 0), size: (size.0 as i32, size.1 as i32) });
+        let elements = path.elements().iter().map(|el| xf * *el).collect();
+        drawn(elements, false, rows, (0, 0), size, |ctx| match rule {
+            FillRule::Winding => ctx.fill_path(),
+            FillRule::EvenOdd => ctx.eo_fill_path(),
+        })
+    }
+
     pub fn cover(path: Exact, rule: FillRule, xf: Transform, rows: Rows, at: (i32, i32), size: (u32, u32)) -> Option<Vec<u8>> {
-        drawn(path, xf, rows, at, size, |ctx| match rule {
+        drawn(elements(path, xf), true, rows, at, size, |ctx| match rule {
             FillRule::Winding => ctx.fill_path(),
             FillRule::EvenOdd => ctx.eo_fill_path(),
         })
     }
 
     pub fn line_cover(path: Exact, line: super::Line, xf: Transform, rows: Rows, at: (i32, i32), size: (u32, u32)) -> Option<Vec<u8>> {
-        drawn(path, xf, rows, at, size, |ctx| {
+        drawn(elements(path, xf), true, rows, at, size, |ctx| {
             ctx.set_line_width(line.width);
             ctx.set_miter_limit(line.miter_limit);
             ctx.set_line_cap(match line.cap {
@@ -231,8 +255,9 @@ mod mac {
         segments.collect()
     }
 
-    /// What `draw` covers of each pixel, with `path` as the context's own.
-    fn drawn(path: Exact, xf: Transform, rows: Rows, (x, y): (i32, i32), (w, h): (u32, u32), draw: impl FnOnce(&CGContext)) -> Option<Vec<u8>> {
+    /// What `draw` covers of each pixel, with the path of `elements` as the context's own, its curves `cut` into the pieces the
+    /// app's exports draw, or left whole.
+    fn drawn(elements: Vec<PathEl>, cut: bool, rows: Rows, (x, y): (i32, i32), (w, h): (u32, u32), draw: impl FnOnce(&CGContext)) -> Option<Vec<u8>> {
         // Rows go up from the image's last: what is worked out in single precision is as in all of it.
         let (left, top, tall) = match rows {
             Rows::Up(image) => (image.at.0, image.at.1, Some(image.size.1)),
@@ -258,7 +283,7 @@ mod mac {
         ctx.translate(skip as f64 - f64::from(x), foot as f64 + tall.map_or(-f64::from(y), |tall| f64::from(y) + h as f64 - f64::from(tall)));
         ctx.begin_path();
         let mut at = (0.0, 0.0);
-        for el in elements(path, xf) {
+        for el in elements {
             match el {
                 PathEl::MoveTo(p) => {
                     at = up(p.into());
@@ -271,12 +296,20 @@ mod mac {
                 PathEl::QuadTo(c, p) => {
                     let (c, p) = (up(c.into()), up(p.into()));
                     let third = |a: (f64, f64)| (a.0 + (c.0 - a.0) * 2.0 / 3.0, a.1 + (c.1 - a.1) * 2.0 / 3.0);
-                    pieces([at, third(at), third(p), p], &mut |p| ctx.add_line_to_point(p.0, p.1));
+                    if cut {
+                        pieces([at, third(at), third(p), p], &mut |p| ctx.add_line_to_point(p.0, p.1));
+                    } else {
+                        ctx.add_quad_curve_to_point(c.0, c.1, p.0, p.1);
+                    }
                     at = p;
                 }
                 PathEl::CurveTo(a, b, p) => {
-                    let p = up(p.into());
-                    pieces([at, up(a.into()), up(b.into()), p], &mut |p| ctx.add_line_to_point(p.0, p.1));
+                    let (a, b, p) = (up(a.into()), up(b.into()), up(p.into()));
+                    if cut {
+                        pieces([at, a, b, p], &mut |p| ctx.add_line_to_point(p.0, p.1));
+                    } else {
+                        ctx.add_curve_to_point(a.0, a.1, b.0, b.1, p.0, p.1);
+                    }
                     at = p;
                 }
                 PathEl::ClosePath => ctx.close_path(),

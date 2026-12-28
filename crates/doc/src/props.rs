@@ -996,7 +996,7 @@ impl Glass {
 
     /// How far a glass that pulls ([`Self::pull`]) of `refraction` 1 moves the backdrop at the middle
     /// of an edge, in document units.
-    pub const PULL: f64 = 58.8;
+    pub const PULL: f64 = 58.45;
 
     /// How far `dispersion` splits the colour channels, as a share of the bend: at full dispersion
     /// red moves up to this much further and blue as much less. Matched to the reference tool:
